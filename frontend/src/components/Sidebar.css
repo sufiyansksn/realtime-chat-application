@@ -598,3 +598,36 @@
 .active-chat {
   background: var(--accent-light);
 }
+
+/* onlin or offline */
+
+.presence-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+}
+
+.presence-status::before {
+    content: "";
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+}
+
+.presence-status.online {
+    color: #22a06b;
+}
+
+.presence-status.online::before {
+    background-color: #22a06b;
+}
+
+.presence-status.offline {
+    color: #888;
+}
+
+.presence-status.offline::before {
+    background-color: #888;
+}

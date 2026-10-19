@@ -2,6 +2,7 @@ import "./Sidebar.css";
 import { useState, useEffect } from "react";
 import { searchUsers } from "../services/users";
 import { getChatRequests, acceptChatRequest, declineChatRequest } from "../services/requests";
+import { createPresenceWebSocket } from "../services/websocket";
 
 function Sidebar({
     selectedChat,
@@ -18,6 +19,8 @@ function Sidebar({
     const [showRequests, setShowRequests] = useState(false);
     const [chatRequests, setChatRequests] = useState([]);
 
+    const [onlineUsers, setOnlineUsers] = useState({});
+
 
     useEffect(() => {
         const loadChatRequests = async () => {
@@ -31,6 +34,41 @@ function Sidebar({
 
         loadChatRequests();
     }, []);
+
+
+    useEffect(() => {
+        const socket = createPresenceWebSocket();
+
+        socket.onopen = () => {
+            console.log("presence websocket is connected")
+        };
+
+        socket.onmessage = (event) => {
+            const data = JSON.parse(event.data);
+
+            console.log("presence update:", data)
+
+            setOnlineUsers((previousUsers) => ({
+                ...previousUsers,
+                [data.user_id]: data.status,
+            }));
+        };
+
+        socket.onerror = (error) => {
+            console.error("presence websocket error:", error);
+        };
+
+        socket.onclose = () => {
+            console.log("presence websocket disconnected");
+        };
+
+        return () => {
+            socket.close();
+        }
+
+    }, []);
+
+
 
     const handleSearch = async () => {
         if (!searchQuery.trim()) {
@@ -296,13 +334,15 @@ function Sidebar({
 
                             <div className="chat-info">
 
-                                <h4>
-                                    {displayName}
-                                </h4>
+                                <h4>{displayName}</h4>
+                                <p>@{room.other_user.username}</p>
 
-                                <p>
-                                    @{room.other_user.username}
-                                </p>
+                                <span className={`presence-status ${
+                                    onlineUsers[room.other_user.id] === "online"? "online":"offline"
+                                }`}>
+                                    {onlineUsers[room.other_user.id] === "online"?"online":"offline"}
+
+                                </span>
 
                             </div>
 

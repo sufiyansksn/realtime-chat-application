@@ -169,6 +169,8 @@ class PresenceConsumer(WebsocketConsumer):
             print("User became ONLINE:", self.user_id)
             self.broadcast_presence("online")
 
+        self.send_initial_presence()
+
         print("Presence Websocket Connected:", self.user.id)
         print("Presence Connection Added:", self.user_id, self.connection_name)
         print("Active connections:",redis_client.scard(f"presence:user:{self.user_id}:connections"),)
@@ -200,14 +202,36 @@ class PresenceConsumer(WebsocketConsumer):
 
 
 
+    
     def broadcast_presence(self, status):
-        contact_ids = async_to_sync(get_accepted_contacts_ids)(self.user_id)
+        contact_ids = async_to_sync(get_accepted_contacts_ids)(
+            self.user_id
+        )
 
         for contact_id in contact_ids:
-            async_to_sync(self.channel_layer.group.send)(
+            async_to_sync(self.channel_layer.group_send)(
                 f"presence_user_{contact_id}",
                 {
                     "type": "presence_update",
-                    "data": {"user_id": self.user_id, "status": status,},
+                    "data": {"user_id": self.user_id, "status": status, },
                 },
-            )   
+            )
+
+
+    
+    def send_initial_presence(self):
+        contact_ids = async_to_sync(get_accepted_contacts_ids)(
+            self.user_id
+        )
+
+        for contact_id in contact_ids:
+            if is_user_online(contact_id):
+                status = "online"
+            else:
+                status = "offline"
+
+            self.send(text_data=json.dumps({
+                "user_id": contact_id,
+                "status": status,
+            }))
+
