@@ -36,37 +36,106 @@ function Sidebar({
     }, []);
 
 
+
+    // Keep one presence WebSocket per logged-in Sidebar and send heartbeats.
     useEffect(() => {
-        const socket = createPresenceWebSocket();
+        let shouldReconnect = true;
+        let reconnectTimer = null;
+        let heartbeatTimer = null;
+        let socket = null;
 
-        socket.onopen = () => {
-            console.log("presence websocket is connected")
+        const clearHeartbeat = () => {
+            if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = null;
+            }
         };
 
-        socket.onmessage = (event) => {
-            const data = JSON.parse(event.data);
+        const connectPresenceSocket = () => {
+            if (!shouldReconnect) return;
 
-            console.log("presence update:", data)
+            const token = localStorage.getItem("access_token:");
+            if (!token) return;
 
-            setOnlineUsers((previousUsers) => ({
-                ...previousUsers,
-                [data.user_id]: data.status,
-            }));
+            let currentSocket;
+            try {
+                currentSocket = createPresenceWebSocket();
+            } catch (error) {
+                console.error("Could not create presence WebSocket:", error);
+                return;
+            }
+
+            socket = currentSocket;
+
+            currentSocket.onopen = () => {
+                if (!shouldReconnect) {
+                    currentSocket.close();
+                    return;
+                }
+
+                console.log("Presence WebSocket connected");
+
+                clearHeartbeat();
+                heartbeatTimer = setInterval(() => {
+                    if (currentSocket.readyState === WebSocket.OPEN) {
+                        currentSocket.send(JSON.stringify({ type: "heartbeat" }));
+                    }
+                }, 20000);
+            };
+
+            currentSocket.onmessage = (event) => {
+                let data;
+                try {
+                    data = JSON.parse(event.data);
+                } catch (error) {
+                    console.error("Invalid presence message:", error);
+                    return;
+                }
+
+                if (data?.user_id == null ||
+                    !["online", "offline"].includes(data.status)) {
+                    return;
+                }
+
+                console.log("Presence update:", data);
+                setOnlineUsers((previousUsers) => ({
+                    ...previousUsers,
+                    [data.user_id]: data.status,
+                }));
+            };
+
+            currentSocket.onerror = (error) => {
+                console.error("Presence WebSocket error:", error);
+            };
+
+            currentSocket.onclose = (event) => {
+                clearHeartbeat();
+                console.log("Presence WebSocket closed:", event.code, event.reason);
+
+                if (shouldReconnect && localStorage.getItem("access_token:")) {
+                    reconnectTimer = setTimeout(connectPresenceSocket, 2000);
+                }
+            };
         };
 
-        socket.onerror = (error) => {
-            console.error("presence websocket error:", error);
-        };
-
-        socket.onclose = () => {
-            console.log("presence websocket disconnected");
-        };
+        connectPresenceSocket();
 
         return () => {
-            socket.close();
-        }
+            shouldReconnect = false;
+            clearTimeout(reconnectTimer);
+            clearHeartbeat();
 
+            if (socket) {
+                // Remove handlers so this intentional close cannot schedule a reconnect.
+                socket.onclose = null;
+                socket.onerror = null;
+                socket.onmessage = null;
+                socket.onopen = null;
+                socket.close();
+            }
+        };
     }, []);
+
 
 
 
@@ -122,6 +191,7 @@ function Sidebar({
             console.log("Failed to decline the request:", error)
         }
     }
+
 
     return (
         <div className="sidebar-content">
@@ -311,7 +381,6 @@ function Sidebar({
                 </div>
             )}
 
-
             {/* Chats List */}
             <div className="chat-list">
 
@@ -354,5 +423,7 @@ function Sidebar({
         </div>
     );
 }
+
+
 
 export default Sidebar;

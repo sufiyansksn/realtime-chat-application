@@ -1,33 +1,115 @@
-import json
 
-from channels.generic.websocket import WebsocketConsumer
-from asgiref.sync import async_to_sync
-from users.models import User
-
-from .models import Room, RoomMembership, Message
-from channels.db import database_sync_to_async
 
 import redis
+from asgiref.sync import async_to_sync
+from channels.db import database_sync_to_async
+from channels.generic.websocket import WebsocketConsumer
 
+from .models import Room, RoomMembership, Message
+
+import json
+import time
+
+# Presence uses a sorted set so each connection expires if its browser disappears
+# without sending a WebSocket disconnect event.
 redis_client = redis.Redis(
     host="127.0.0.1",
     port=6379,
     decode_responses=True,
 )
 
-def add_user_connection(user_id,channel_name):
-    key = f"presence:user:{user_id}:connections"
-    redis_client.sadd(key, channel_name)
+PRESENCE_TTL_SECONDS = 60
+ACTIVE_CONNECTIONS_KEY = "presence:active_connections"
+
+
+def user_connections_key(user_id):
+    return f"presence:user:{user_id}:connections"
+
+
+def connection_member(user_id, channel_name):
+    return f"{user_id}|{channel_name}"
+
+
+def _remove_expired_connections():
+    """Remove expired connections and return users who became offline."""
+    now = time.time()
+    expired = redis_client.zrangebyscore(
+        ACTIVE_CONNECTIONS_KEY, "-inf", now
+    )
+    users_to_check = set()
+
+    for member in expired:
+        user_id_text, channel_name = member.split("|", 1)
+        user_id = int(user_id_text)
+
+        # Only remove this connection if it is still expired. A heartbeat may
+        # have refreshed it after zrangebyscore returned it.
+        score = redis_client.zscore(ACTIVE_CONNECTIONS_KEY, member)
+        if score is None or score > now:
+            continue
+
+        redis_client.zrem(ACTIVE_CONNECTIONS_KEY, member)
+        redis_client.zrem(user_connections_key(user_id), channel_name)
+        users_to_check.add(user_id)
+
+    offline_users = []
+    for user_id in users_to_check:
+        # Also prune expired entries from this user's sorted set.
+        redis_client.zremrangebyscore(
+            user_connections_key(user_id), "-inf", now
+        )
+        if redis_client.zcard(user_connections_key(user_id)) == 0:
+            offline_users.append(user_id)
+
+    return offline_users
+
+
+def add_user_connection(user_id, channel_name):
+    """Register/refresh one connection; return True on offline -> online."""
+    _remove_expired_connections()
+    key = user_connections_key(user_id)
+    before = redis_client.zcard(key)
+    expiry = time.time() + PRESENCE_TTL_SECONDS
+    member = connection_member(user_id, channel_name)
+
+    redis_client.zadd(key, {channel_name: expiry})
+    redis_client.zadd(ACTIVE_CONNECTIONS_KEY, {member: expiry})
+    return before == 0
+
+
+def refresh_user_connection(user_id, channel_name):
+    """Refresh the TTL from a heartbeat; return True if it restores online."""
+    offline_users = _remove_expired_connections()
+    key = user_connections_key(user_id)
+    before = redis_client.zcard(key)
+    expiry = time.time() + PRESENCE_TTL_SECONDS
+    member = connection_member(user_id, channel_name)
+
+    redis_client.zadd(key, {channel_name: expiry})
+    redis_client.zadd(ACTIVE_CONNECTIONS_KEY, {member: expiry})
+    return before == 0, offline_users
+
 
 def remove_user_connection(user_id, channel_name):
-    key = f"presence:user:{user_id}:connections"
-    redis_client.srem(key, channel_name)
+    """Remove one connection and return users who became offline."""
+    offline_users = set(_remove_expired_connections())
+    key = user_connections_key(user_id)
+    member = connection_member(user_id, channel_name)
+
+    existed = redis_client.zrem(key, channel_name) > 0
+    redis_client.zrem(ACTIVE_CONNECTIONS_KEY, member)
+
+    if existed and redis_client.zcard(key) == 0:
+        offline_users.add(user_id)
+
+    return offline_users
 
 
 def is_user_online(user_id):
-    key = f"presence:user:{user_id}:connections"
-    return redis_client.scard(key) > 0   
-
+    now = time.time()
+    key = user_connections_key(user_id)
+    redis_client.zremrangebyscore(key, "-inf", now)
+    return redis_client.zcard(key) > 0
 
 
 @database_sync_to_async
@@ -35,7 +117,7 @@ def get_accepted_contacts_ids(user_id):
     from .models import ChatRequest
 
     sent_requests = ChatRequest.objects.filter(
-        sender_id=user_id, 
+        sender_id=user_id,
         status="ACCEPTED",
     ).values_list("receiver_id", flat=True)
 
@@ -47,76 +129,53 @@ def get_accepted_contacts_ids(user_id):
     return list(set(sent_requests) | set(received_requests))
 
 
-
 @database_sync_to_async
 def is_room_member(room_id, user):
     return RoomMembership.objects.filter(
-        room_id = room_id,
-        user = user
+        room_id=room_id,
+        user=user,
     ).exists()
 
+
 class ChatConsumer(WebsocketConsumer):
-
-    def connect(self): #self refers to the current websocket connection.
-
-        #getting the room-id from the "websockets url"
+    def connect(self):
         self.room_id = self.scope["url_route"]["kwargs"]["room_id"]
 
         is_member = async_to_sync(is_room_member)(
             self.room_id,
-            self.scope["user"]
+            self.scope["user"],
         )
-
         if not is_member:
             self.close(code=4003)
             return
 
-        #create group name
         self.room_group_name = f"room_{self.room_id}"
-
-        #adding the websocket connection to the grup
-        async_to_sync(self.channel_layer.group_add)(  #self.channel_layer.group_add() syas "Add this WebSocket connection to this group."
-            self.room_group_name,
-            self.channel_name
-            #the above both lines means: Put the WebSocket connection specific.xyz123 inside the group room_6.
-        )
-        self.accept() #giving permission. The browser will fail to establish the WebSocket
-
-        
-        print("Connected")
-        print("Room ID:", self.room_id)
-        print("Group:", self.room_group_name)
-        print(self.scope["user"])
-
-
-    def disconnect(self, close_code):
-        async_to_sync(self.channel_layer.group_discard)( #group_discard() removes this connection from the room group.
+        async_to_sync(self.channel_layer.group_add)(
             self.room_group_name,
             self.channel_name,
         )
+        self.accept()
 
+        print("Chat WebSocket connected:", self.scope["user"], "room:", self.room_id)
 
-        print("Disconnected")
-        print("Room ID:", self.room_id)
-        print("Close Code:", close_code)
+    def disconnect(self, close_code):
+        if hasattr(self, "room_group_name"):
+            async_to_sync(self.channel_layer.group_discard)(
+                self.room_group_name,
+                self.channel_name,
+            )
+        print("Chat WebSocket disconnected; room:", getattr(self, "room_id", None),
+              "code:", close_code)
 
-
-    def receive(self, text_data): #receive method is called when the client sends a message.
-        print("Message Received", text_data) #text_data is acarrying the message.
-
-        #1. find the room 
-        room = Room.objects.get(id=self.room_id) #taking the room object
-
-        #2. Save the messages to database.
+    def receive(self, text_data):
+        room = Room.objects.get(id=self.room_id)
         message = Message.objects.create(
             room=room,
             sender=self.scope["user"],
-            content=text_data
+            content=text_data,
         )
-
-        #3. Broadcast to everyone in the room.
         async_to_sync(self.channel_layer.group_send)(
-            self.room_group_name, #means send the event to everyone in this room
+            self.room_group_name,
             {
                 "type": "chat_message",
                 "message": {
@@ -124,58 +183,54 @@ class ChatConsumer(WebsocketConsumer):
                     "sender": message.sender_id,
                     "content": message.content,
                     "created_at": message.created_at.isoformat(),
-                }
-            }
+                },
+            },
         )
 
-        # self.send(text_data=text_data)
-
     def chat_message(self, event):
-
-        message = event["message"]
-        # self.send(text_data=message)
-        self.send(text_data=json.dumps(message))
-
-        
+        self.send(text_data=json.dumps(event["message"]))
 
 
 class PresenceConsumer(WebsocketConsumer):
     def connect(self):
         self.user = self.scope["user"]
-
         if not self.user.is_authenticated:
             self.close(code=4003)
             return
 
-        self.presence_group_name = f"presence_user_{self.user.id}"
+        self.user_id = self.user.id
+        self.connection_name = self.channel_name
+        self.presence_group_name = f"presence_user_{self.user_id}"
 
         async_to_sync(self.channel_layer.group_add)(
             self.presence_group_name,
             self.channel_name,
         )
-
         self.accept()
 
-        self.user_id = self.user.id
-        self.connection_name = self.channel_name
+        # Clear expired connections first, then register this socket.
+        expired_offline_users = _remove_expired_connections()
+        became_online = add_user_connection(self.user_id, self.connection_name)
 
-        connections_before = redis_client.scard(f"presence:user:{self.user_id}:connections")
+        for offline_user_id in set(expired_offline_users):
+            self.broadcast_presence_for_user(offline_user_id, "offline")
 
-        add_user_connection(self.user_id, self.connection_name)
-
-        connections_after = redis_client.scard(f"presence:user:{self.user_id}:connections")
-
-        if connections_before == 0 and connections_after > 0:
+        if became_online:
             print("User became ONLINE:", self.user_id)
             self.broadcast_presence("online")
 
+        # A newly connected client needs the current status of accepted contacts.
         self.send_initial_presence()
 
-        print("Presence Websocket Connected:", self.user.id)
-        print("Presence Connection Added:", self.user_id, self.connection_name)
-        print("Active connections:",redis_client.scard(f"presence:user:{self.user_id}:connections"),)
+        print(
+            "Presence WebSocket connected:",
+            self.user_id,
+            "connection:",
+            self.connection_name,
+            "active connections:",
+            redis_client.zcard(user_connections_key(self.user_id)),
+        )
 
-    
     def disconnect(self, close_code):
         print("Presence disconnect called:", close_code)
 
@@ -185,53 +240,66 @@ class PresenceConsumer(WebsocketConsumer):
                 self.channel_name,
             )
 
-        if hasattr(self, "user_id"):
-            remove_user_connection(self.user_id, self.connection_name)
+        if hasattr(self, "user_id") and hasattr(self, "connection_name"):
+            offline_users = remove_user_connection(
+                self.user_id,
+                self.connection_name,
+            )
+            for offline_user_id in offline_users:
+                print("User became OFFLINE:", offline_user_id)
+                self.broadcast_presence_for_user(offline_user_id, "offline")
 
-            connection_after = redis_client.scard(f"presence:user:{self.user_id}:connections")
-            if connection_after == 0:
-                print("User becomed OFFLINE:", self.user_id)
-                self.broadcast_presence("offline")
+            print(
+                "Presence connection removed:",
+                self.user_id,
+                self.connection_name,
+                "active connections:",
+                redis_client.zcard(user_connections_key(self.user_id)),
+            )
 
-            print("Presence connection removed:",self.user_id, self.connection_name,)
-            print("Active connections:",redis_client.scard(f"presence:user:{self.user_id}:connections"),)
+    def receive(self, text_data):
+        """The frontend sends a heartbeat every 20 seconds."""
+        try:
+            data = json.loads(text_data)
+        except (TypeError, json.JSONDecodeError):
+            return
 
+        if data.get("type") != "heartbeat":
+            return
+
+        became_online, expired_offline_users = refresh_user_connection(
+            self.user_id,
+            self.connection_name,
+        )
+
+        for offline_user_id in set(expired_offline_users):
+            self.broadcast_presence_for_user(offline_user_id, "offline")
+
+        if became_online:
+            self.broadcast_presence("online")
 
     def presence_update(self, event):
         self.send(text_data=json.dumps(event["data"]))
 
-
-
-    
-    def broadcast_presence(self, status):
-        contact_ids = async_to_sync(get_accepted_contacts_ids)(
-            self.user_id
-        )
-
+    def broadcast_presence_for_user(self, user_id, status):
+        contact_ids = async_to_sync(get_accepted_contacts_ids)(user_id)
         for contact_id in contact_ids:
             async_to_sync(self.channel_layer.group_send)(
                 f"presence_user_{contact_id}",
                 {
                     "type": "presence_update",
-                    "data": {"user_id": self.user_id, "status": status, },
+                    "data": {"user_id": user_id, "status": status},
                 },
             )
 
+    def broadcast_presence(self, status):
+        self.broadcast_presence_for_user(self.user_id, status)
 
-    
     def send_initial_presence(self):
-        contact_ids = async_to_sync(get_accepted_contacts_ids)(
-            self.user_id
-        )
-
+        contact_ids = async_to_sync(get_accepted_contacts_ids)(self.user_id)
         for contact_id in contact_ids:
-            if is_user_online(contact_id):
-                status = "online"
-            else:
-                status = "offline"
-
+            status = "online" if is_user_online(contact_id) else "offline"
             self.send(text_data=json.dumps({
                 "user_id": contact_id,
                 "status": status,
             }))
-

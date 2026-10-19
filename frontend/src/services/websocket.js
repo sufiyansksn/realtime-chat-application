@@ -1,22 +1,24 @@
 
-
-export function createWebSocket(roomId){
+export function createWebSocket(roomId) {
     const token = localStorage.getItem("access_token:");
 
-    const socket = new WebSocket(
-        `ws://localhost:8000/ws/chat/${roomId}/?token=${token}`
+    if (!token) {
+        throw new Error("Access token not found.");
+    }
+
+    return new WebSocket(
+        `ws://localhost:8000/ws/chat/${roomId}/?token=${encodeURIComponent(token)}`
     );
-
-    return socket
 }
-
 
 export function createPresenceWebSocket() {
     const token = localStorage.getItem("access_token:");
 
-    const socket = new WebSocket(
+    if (!token) {
+        throw new Error("Access token not found.");
+    }
+
+    return new WebSocket(
         `ws://localhost:8000/ws/presence/?token=${encodeURIComponent(token)}`
     );
-
-    return socket;
 }
