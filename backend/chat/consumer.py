@@ -5,10 +5,12 @@ from asgiref.sync import async_to_sync
 from channels.db import database_sync_to_async
 from channels.generic.websocket import WebsocketConsumer
 
-from .models import Room, RoomMembership, Message
+from .models import Room, RoomMembership, Message, MessageReceipt
 
 import json
 import time
+
+from django.utils import timezone
 
 # Presence uses a sorted set so each connection expires if its browser disappears
 # without sending a WebSocket disconnect event.
@@ -137,6 +139,23 @@ def is_room_member(room_id, user):
     ).exists()
 
 
+@database_sync_to_async
+def make_message_delivered(message_id, recipient):
+    receipt = MessageReceipt.objects.filter(
+        message_id=message_id,
+        recipient=recipient,
+    ).first()
+
+    if receipt is None:
+        return None
+
+    if receipt.delivered_at is None:
+        receipt.delivered_at = timezone.now()
+        receipt.save(update_fields=["delivered_at"])
+
+    return receipt.delivered_at
+
+
 class ChatConsumer(WebsocketConsumer):
     def connect(self):
         self.room_id = self.scope["url_route"]["kwargs"]["room_id"]
@@ -165,20 +184,60 @@ class ChatConsumer(WebsocketConsumer):
                 self.channel_name,
             )
         print("Chat WebSocket disconnected; room:", getattr(self, "room_id", None),
-              "code:", close_code)
+            "code:", close_code)
 
     def receive(self, text_data):
+        print("CHAT RECEIVE CALLED:", text_data)
+
+        try:
+            data = json.loads(text_data)
+        except json.JSONDecodeError:
+            return
+
+        message_type = data.get("type")
+
+        if message_type == "delivered":
+            message_id = data.get("message_id")
+
+            if isinstance(message_id, int) and not isinstance(message_id, bool):
+                self.handle_delivery_act(message_id)
+
+            return
+
+        #checking the content is chat message or delivered
+        if message_type != "chat_message":
+            return
+
+        content = data.get("content", "").strip()
+
+        if not content:
+            return
+
         room = Room.objects.get(id=self.room_id)
         message = Message.objects.create(
             room=room,
             sender=self.scope["user"],
-            content=text_data,
+            content=content,
         )
+
+        print("MESSAGE SAVED:", message.id, message.content)
+
+        #creating a delivery receipt for each recipient
+        recipient_memberships = RoomMembership.objects.filter(room=room).exclude(user=self.scope["user"])
+
+        for membership in recipient_memberships:
+            MessageReceipt.objects.get_or_create(
+                message=message,
+                recipient=membership.user,
+            )
+
+        #broadcast the message through the channels layer
         async_to_sync(self.channel_layer.group_send)(
             self.room_group_name,
             {
                 "type": "chat_message",
                 "message": {
+                    "type": "chat_message",
                     "id": message.id,
                     "sender": message.sender_id,
                     "content": message.content,
@@ -186,9 +245,43 @@ class ChatConsumer(WebsocketConsumer):
                 },
             },
         )
+        print("BROADCASTING TO GROUP:", self.room_group_name)
+
+    def handle_delivery_act(self, message_id):
+        message = Message.objects.filter(
+            id = message_id,
+            room_id=self.room_id,
+        ).first()
+
+        if message is None or message.sender_id == self.scope["user"].id:
+            return
+
+        deliverd_at = async_to_sync(make_message_delivered)(message_id, self.scope["user"],)
+
+        if deliverd_at is None:
+            return
+
+        async_to_sync(self.channel_layer.group_send)(
+            self.room_group_name,
+            {
+                "type": "delivery_update",
+                "data": {
+                    "type": "delivery_update",
+                    "message_id": message_id,
+                    "recipient_id" : self.scope["user"].id,
+                    "delivered_at" : deliverd_at.isoformat(),
+                }
+            }
+        )
+
 
     def chat_message(self, event):
+        print("CHAT EVENT RECEIVED BY CONSUMER:", event)
         self.send(text_data=json.dumps(event["message"]))
+
+
+    def delivery_update(self, event):
+        self.send(text_data=json.dumps(event["data"]))
 
 
 class PresenceConsumer(WebsocketConsumer):

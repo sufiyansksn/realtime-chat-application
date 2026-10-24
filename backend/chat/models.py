@@ -76,3 +76,36 @@ class ChatRequest(models.Model):
                 name = "unique_chat_request",
             )
         ]
+
+
+
+#for read recipients 
+class MessageReceipt(models.Model):
+    message = models.ForeignKey(
+        Message,
+        on_delete=models.CASCADE,
+        related_name="receipts",
+    )
+
+    recipient = models.ForeignKey(
+        User,
+        on_delete=models.CASCADE,
+        related_name="message_receipts",
+    )
+
+    delivered_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["message", "recipient"],
+                name="unique_message_recipient_receipt",
+            )
+        ]
+
+    def __str__(self):
+        return f"Message {self.message_id} -> User {self.recipient_id}"
+

@@ -182,3 +182,23 @@
 .send-button:hover {
   opacity: 0.9;
 }
+
+
+
+.message-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+
+.delivery-tick {
+    font-size: 13px;
+    font-weight: 600;
+    color: #060606;
+    letter-spacing: -3px;
+    padding-right: 3px;
+}
+
+.delivery-tick.delivered {
+    color: #060507;
+}

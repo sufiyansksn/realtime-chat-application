@@ -11,6 +11,10 @@ from .models import Room, RoomMembership, Message, ChatRequest
 from .serializers import RoomSerializer, MessageSerializer, ChatRequestSerializer, IncomingChatRequestSerializer
 
 from django.shortcuts import get_object_or_404
+
+from asgiref.sync import async_to_sync
+from channels.layers import get_channel_layer
+from django.utils import timezone
 # Create your views here.
 
 
@@ -33,21 +37,18 @@ class RoomListCreateView(ListCreateAPIView):
         )
 
 class MessageListCreateView(ListCreateAPIView):
-
     serializer_class = MessageSerializer
     permission_classes = [IsAuthenticated]
 
-    def get_queryset(self):
-        room_id = self.kwargs["room_id"]
-
+    def get_room(self):
         room = get_object_or_404(
             Room,
-            id=room_id
+            id=self.kwargs["room_id"],
         )
-        
+
         is_member = RoomMembership.objects.filter(
             room=room,
-            user=self.request.user
+            user=self.request.user,
         ).exists()
 
         if not is_member:
@@ -55,31 +56,58 @@ class MessageListCreateView(ListCreateAPIView):
                 "You are not a member of this room."
             )
 
-        return Message.objects.filter(
-            room=room
+        return room
+
+    def get_queryset(self):
+        room = self.get_room()
+        user = self.request.user
+
+        # Acknowledge previously undelivered messages received by this user.
+        pending_receipts = Message.objects.filter(
+            room=room,
+            receipts__recipient=user,
+            receipts__delivered_at__isnull=True,
+        ).exclude(
+            sender=user,
+        ).distinct()
+
+        delivered_message_ids = list(
+            pending_receipts.values_list("id", flat=True)
         )
+
+        if delivered_message_ids:
+            from .models import MessageReceipt
+
+            MessageReceipt.objects.filter(
+                message_id__in=delivered_message_ids,
+                recipient=user,
+                delivered_at__isnull=True,
+            ).update(delivered_at=timezone.now())
+
+            # Notify connected users in this room about delivery updates.
+            channel_layer = get_channel_layer()
+
+            for message_id in delivered_message_ids:
+                async_to_sync(channel_layer.group_send)(
+                    f"room_{room.id}",
+                    {
+                        "type": "delivery_update",
+                        "data": {
+                            "type": "delivery_update",
+                            "message_id": message_id,
+                            "recipient_id": user.id,
+                        },
+                    },
+                )
+
+        return Message.objects.filter(room=room).order_by("created_at")
 
     def perform_create(self, serializer):
-        room_id = self.kwargs["room_id"]
-
-        room = get_object_or_404(
-            Room,
-            id = room_id
-        )
-
-        is_member = RoomMembership.objects.filter(
-            room=room,
-            user=self.request.user
-        ).exists()
-
-        if not is_member:
-            raise PermissionDenied(
-                "You are not member of this room."
-            )
+        room = self.get_room()
 
         serializer.save(
             room=room,
-            sender=self.request.user
+            sender=self.request.user,
         )
 
 class ChatRequestCreateView(APIView):
@@ -238,6 +266,7 @@ class ChatRequestListView(APIView):
         )
 
         return Response (serializer.data)
+
 
 
 # class RoomCreateView(CreateAPIView):

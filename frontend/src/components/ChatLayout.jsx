@@ -7,20 +7,47 @@ import { getChatRooms } from "../services/auth";
 
 function ChatLayout({ handleLogout, handleThemeToggle }) {
 
-    const[selectedChat, setSelectedChat] = useState("");
+    const [selectedChat, setSelectedChat] = useState(() => {
+        return localStorage.getItem("selected_chat") || "";
+    });
     const [rooms, setRooms] = useState([]);
 
     const loadRooms = () => {
-        getChatRooms().then((rooms) => {
-            setRooms(rooms)
-        })
-        .catch((error) => {
-            console.error("getChatrooms error:", error);
-        });
+        getChatRooms()
+            .then((loadedRooms) => {
+                setRooms(loadedRooms);
+
+                setSelectedChat((currentChat) => {
+                    const savedChat = currentChat || localStorage.getItem("selected_chat");
+
+                    const chatExists = loadedRooms.some(
+                        (room) => String(room.id) === String(savedChat)
+                    );
+
+                    if (chatExists) {
+                        return loadedRooms.find(
+                            (room) => String(room.id) === String(savedChat)
+                        ).id;
+                    }
+
+                    return loadedRooms.length > 0
+                        ? loadedRooms[0].id
+                        : "";
+                });
+            })
+            .catch((error) => {
+                console.error("getChatRooms error:", error);
+            });
     };
     useEffect(() => {
-        loadRooms();    
-    },[]);
+        loadRooms();
+    }, []);
+
+    useEffect(() => {
+        if (selectedChat) {
+            localStorage.setItem("selected_chat", selectedChat);
+        }
+    }, [selectedChat]);
 
     return (
         <div className="chat-layout">

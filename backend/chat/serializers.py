@@ -2,6 +2,7 @@ from rest_framework import serializers
 from .models import Room, Message,RoomMembership, ChatRequest
 from users.serializers import UserSearchSerializer
 
+
 class RoomSerializer(serializers.ModelSerializer):
 
     other_user = serializers.SerializerMethodField()
@@ -34,6 +35,7 @@ class RoomSerializer(serializers.ModelSerializer):
 
 
 class MessageSerializer(serializers.ModelSerializer):
+    delivered = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
@@ -42,6 +44,35 @@ class MessageSerializer(serializers.ModelSerializer):
             "room",
             "sender",
         ]
+
+    def get_delivered(self, message):
+        request = self.context.get("request")
+
+        if request is None or not request.user.is_authenticated:
+            return False
+
+        # For a message we sent, check whether all recipients
+        # have received it.
+        if message.sender_id == request.user.id:
+            receipts = message.receipts.all()
+
+            return (
+                receipts.exists()
+                and not receipts.filter(
+                    delivered_at__isnull=True
+                ).exists()
+            )
+
+        # For a message we received, check our own receipt.
+        receipt = message.receipts.filter(
+            recipient=request.user
+        ).first()
+
+        return (
+            receipt is not None
+            and receipt.delivered_at is not None
+        )
+
 
 class ChatRequestSerializer(serializers.ModelSerializer):
     class Meta:
@@ -55,3 +86,6 @@ class IncomingChatRequestSerializer(serializers.ModelSerializer):
     class Meta:
         model = ChatRequest
         fields = ["id", "sender", "status", "created_at"]
+
+
+

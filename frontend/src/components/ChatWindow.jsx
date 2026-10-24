@@ -53,6 +53,7 @@ function ChatWindow({ selectedChat, rooms }) {
                     type: message.sender === currentUser?.id ? "sent" : "received",
                     content: message.content,
                     time: new Date(message.created_at).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit",}),
+                    delivered: message.delivered ?? false,
                 }));
 
                 setMessages(formattedMessages);
@@ -89,21 +90,53 @@ function ChatWindow({ selectedChat, rooms }) {
             };
 
             socket.onmessage = (event) => {
-                const message = JSON.parse(event.data);
+                const data = JSON.parse(event.data); //converting string into javascript object
+
+                //handling the delivery status updatea
+                 if (data.type === "delivery_update") {
+                    setMessages((previousMessages) =>
+                        previousMessages.map((message) =>
+                            message.id === data.message_id
+                                ? { ...message, delivered: true }
+                                : message
+                        )
+                    );
+                    return;
+                }
+
+                if (data.type !== "chat_message"){
+                    return;
+                }
+
+
 
                 const formattedMessage = {
-                    id: message.id,
-                    type: message.sender === currentUser.id ? "sent" : "received",
-                    content: message.content,
-                    time: new Date(message.created_at).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit",}),
+                    id: data.id,
+                    type: data.sender === currentUser.id ? "sent" : "received",
+                    content: data.content,
+                    time: new Date(data.created_at).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                    }),
+                    delivered: false,
                 };
 
                 setMessages((previousMessages) => [
                     ...previousMessages,
                     formattedMessage,
                 ]);
+
+                //Acknowledging delivvery when another user sends a message.
+                if (data.sender !== currentUser.id) {
+                    socket.send(JSON.stringify({
+                        type: "delivered",
+                        message_id: data.id,
+                    }));
+                    }
+
             };
 
+                
             socket.onclose = () => {
                 console.log("WebSocket Disconnected!");
                 setConnectionStatus("disconnected");
@@ -141,7 +174,7 @@ function ChatWindow({ selectedChat, rooms }) {
 
     useEffect(() => {
         messagesEndRef.current?.scrollIntoView({
-            behavior: "smooth",
+            behavior: "instant",
         });
     }, [messages]);
 
@@ -157,8 +190,15 @@ function ChatWindow({ selectedChat, rooms }) {
             return;
         }
 
-        //in this line iam sending Message through the websocket.
-        socketRef.current.send(messageText);
+        // //in this line iam sending Message through the websocket.
+        // socketRef.current.send(messageText);
+
+        const payload = {
+            type : "chat_message",
+            content : messageText.trim(),
+        };
+
+        socketRef.current.send(JSON.stringify(payload));
 
         //Clearing the input after sending.
         setMessageText("");
@@ -192,15 +232,31 @@ function ChatWindow({ selectedChat, rooms }) {
             {/* Messages */}
             <div className="message-list">
 
+                
                 {messages.map((message) => (
                     <div
                         key={message.id}
                         className={`message ${message.type}`}
                     >
                         <p>{message.content}</p>
-                        <span>{message.time}</span>
+
+                        <span className="message-meta">
+                            {message.time}
+
+                            {message.type === "sent" && (
+                                <span
+                                    className={`delivery-tick ${
+                                        message.delivered ? "delivered" : ""
+                                    }`}
+                                    title={message.delivered ? "Delivered" : "Sent"}
+                                >
+                                    {message.delivered ? "✓✓" : "✓"}
+                                </span>
+                            )}
+                        </span>
                     </div>
                 ))}
+
 
                 <div ref={messagesEndRef}></div>
 
