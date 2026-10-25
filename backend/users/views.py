@@ -1,4 +1,3 @@
-from django.shortcuts import render
 
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
@@ -6,8 +5,8 @@ from rest_framework.response import Response
 
 from .models import User
 from .serializers import UserSearchSerializer
+from chat.models import ChatRequest, Room, RoomMembership
 
-# Create your views here.
 
 class UserSearchView(APIView):
     permission_classes = [IsAuthenticated]
@@ -15,8 +14,50 @@ class UserSearchView(APIView):
     def get(self, request):
         query = request.query_params.get("username", "").strip()
 
-        users = User.objects.filter(username__icontains = query).exclude(id=request.user.id)[:10]
+        users = User.objects.filter(
+            username__icontains=query
+        ).exclude(
+            id=request.user.id
+        )[:10]
 
-        serializer = UserSearchSerializer(users, many=True)
+        results = []
 
-        return Response(serializer.data)
+        for user in users:
+            room_name = (
+                f"private_{min(request.user.id, user.id)}_"
+                f"{max(request.user.id, user.id)}"
+            )
+
+            accepted_chat = Room.objects.filter(
+                name=room_name,
+                roommembership__user=request.user,
+            ).filter(
+                roommembership__user=user,
+            ).exists()
+
+            outgoing_request = ChatRequest.objects.filter(
+                sender=request.user,
+                receiver=user,
+                status="PENDING",
+            ).exists()
+
+            incoming_request = ChatRequest.objects.filter(
+                sender=user,
+                receiver=request.user,
+                status="PENDING",
+            ).exists()
+
+            if accepted_chat:
+                relationship_status = "ACCEPTED"
+            elif incoming_request:
+                relationship_status = "PENDING_RECEIVED"
+            elif outgoing_request:
+                relationship_status = "PENDING_SENT"
+            else:
+                relationship_status = "NONE"
+
+            user_data = UserSearchSerializer(user).data
+            user_data["relationship_status"] = relationship_status
+            results.append(user_data)
+
+        return Response(results)

@@ -1,7 +1,7 @@
 import "./Sidebar.css";
 import { useState, useEffect } from "react";
 import { searchUsers } from "../services/users";
-import { getChatRequests, acceptChatRequest, declineChatRequest } from "../services/requests";
+import { getChatRequests, acceptChatRequest, declineChatRequest, sendChatRequest } from "../services/requests";
 import { createPresenceWebSocket } from "../services/websocket";
 
 function Sidebar({
@@ -22,18 +22,32 @@ function Sidebar({
     const [onlineUsers, setOnlineUsers] = useState({});
 
 
+    
     useEffect(() => {
+        let isActive = true;
+
         const loadChatRequests = async () => {
             try {
                 const requests = await getChatRequests();
-                setChatRequests(requests);
+
+                if (isActive) {
+                    setChatRequests(requests);
+                }
             } catch (error) {
                 console.error("Failed to load chat requests:", error);
             }
         };
 
         loadChatRequests();
+
+        const intervalId = setInterval(loadChatRequests, 5000);
+
+        return () => {
+            isActive = false;
+            clearInterval(intervalId);
+        };
     }, []);
+
 
 
 
@@ -137,60 +151,97 @@ function Sidebar({
     }, []);
 
 
-
-
+    
     const handleSearch = async () => {
-        if (!searchQuery.trim()) {
+        const query = searchQuery.trim();
+
+        if (!query) {
             setSearchResults([]);
             return;
         }
 
         try {
-            const users = await searchUsers(searchQuery);
+            const users = await searchUsers(query);
 
-            console.log("search results:", users);
+            // Do not show results if the search field was cleared
+            // while the request was still running.
+            if (searchQuery.trim() !== query) {
+                return;
+            }
 
             setSearchResults(users);
         } catch (error) {
             console.error("User search failed:", error);
-            setSearchResults([]);
+
+            if (searchQuery.trim() === query) {
+                setSearchResults([]);
+            }
         }
     };
+
+
+
+    
+    const handleSendRequest = async (receiverId) => {
+        try {
+            await sendChatRequest(receiverId);
+
+            if (searchQuery.trim()) {
+                const users = await searchUsers(searchQuery.trim());
+                setSearchResults(users);
+            }
+        } catch (error) {
+            const message =
+                error.response?.data?.details ||
+                error.response?.data?.detail ||
+                error.message ||
+                "Failed to send chat request.";
+
+            alert(message);
+        }
+    };
+
+
+
 
     const handleRequests = () => {
         setShowRequests((previous) => !previous);
     };
 
+    
     const handleAccept = async (requestId) => {
-        try{
-            const response = await acceptChatRequest(requestId);
-            console.log("Chat request accepted:", response);
+        try {
+            await acceptChatRequest(requestId);
 
-            setChatRequests((previousRequests) =>
-                previousRequests.filter((request) => request.id !== requestId
-                )
+            setChatRequests((previous) =>
+                previous.filter((request) => request.id !== requestId)
             );
 
-            loadRooms();
-        }catch(error){
-            console.log("Failed to accept the request:", error);
+            await loadRooms();
+        } catch (error) {
+            console.error("Failed to accept the request:", error);
+            alert(
+                error.response?.data?.detail ||
+                "Failed to accept the chat request."
+            );
         }
     };
 
-
     const handleDecline = async (requestId) => {
-        try{
-            const response = await declineChatRequest(requestId);
-            console.log("Chat request declined:", response)
+        try {
+            await declineChatRequest(requestId);
 
-            setChatRequests((previousRequests) => 
-                previousRequests.filter((request) => request.id != requestId)
+            setChatRequests((previous) =>
+                previous.filter((request) => request.id !== requestId)
             );
-        
-        }catch(error) {
-            console.log("Failed to decline the request:", error)
+        } catch (error) {
+            console.error("Failed to decline the request:", error);
+            alert(
+                error.response?.data?.detail ||
+                "Failed to decline the chat request."
+            );
         }
-    }
+    };
 
 
     return (
@@ -230,19 +281,26 @@ function Sidebar({
 
                     <span>🔎</span>
 
+                    
                     <input
                         type="text"
                         placeholder="Search chats..."
                         value={searchQuery}
-                        onChange={(event) =>
-                            setSearchQuery(event.target.value)
-                        }
+                        onChange={(event) => {
+                            const value = event.target.value;
+                            setSearchQuery(value);
+
+                            if (!value.trim()) {
+                                setSearchResults([]);
+                            }
+                        }}
                         onKeyDown={(event) => {
                             if (event.key === "Enter") {
                                 handleSearch();
                             }
                         }}
                     />
+
 
                 </div>
 
@@ -286,12 +344,42 @@ function Sidebar({
                             </div>
 
                             <div className="chat-info">
+                                <h4>{user.username}</h4>
+                            </div>                     
+                                                        
+                            <button
+                                type="button"
+                                disabled={
+                                    user.relationship_status === "PENDING_SENT" ||
+                                    user.relationship_status === "PENDING_RECEIVED"
+                                }
+                                onClick={() => {
+                                    if (user.relationship_status === "ACCEPTED") {
+                                        const existingRoom = rooms.find(
+                                            (room) =>
+                                                String(room.other_user?.id) === String(user.id)
+                                        );
 
-                                <h4>
-                                    {user.username}
-                                </h4>
+                                        if (existingRoom) {
+                                            setSelectedChat(existingRoom.id);
+                                        } else {
+                                            loadRooms();
+                                        }
+                                    } else if (user.relationship_status === "NONE") {
+                                        handleSendRequest(user.id);
+                                    }
+                                }}
+                            >
+                                {user.relationship_status === "ACCEPTED"
+                                    ? "Chat"
+                                    : user.relationship_status === "PENDING_SENT"
+                                    ? "Request Sent"
+                                    : user.relationship_status === "PENDING_RECEIVED"
+                                    ? "Request Received"
+                                    : "Send Request"}
+                            </button>
 
-                            </div>
+
 
                         </div>
 

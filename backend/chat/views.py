@@ -15,6 +15,8 @@ from django.shortcuts import get_object_or_404
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.utils import timezone
+
+from users.models import User
 # Create your views here.
 
 
@@ -110,58 +112,112 @@ class MessageListCreateView(ListCreateAPIView):
             sender=self.request.user,
         )
 
+
 class ChatRequestCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
         receiver_id = request.data.get("receiver")
 
-        if receiver_id == request.user.id:
+        if not receiver_id:
             return Response(
-                {"details":"You cannot send a chat request to yourself"},
-                status=status.HTTP_400_BAD_REQUEST
+                {"detail": "Receiver is required."},
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
+        try:
+            receiver = User.objects.get(id=receiver_id)
+        except (User.DoesNotExist, ValueError, TypeError):
+            return Response(
+                {"detail": "Invalid receiver."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if receiver.id == request.user.id:
+            return Response(
+                {"detail": "You cannot send a request to yourself."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Check whether the users are already connected.
+        user1_id = min(request.user.id, receiver.id)
+        user2_id = max(request.user.id, receiver.id)
+        room_name = f"private_{user1_id}_{user2_id}"
+
+        accepted_chat = Room.objects.filter(
+            name=room_name,
+            roommembership__user=request.user,
+        ).filter(
+            roommembership__user=receiver,
+        ).exists()
+
+        if accepted_chat:
+            return Response(
+                {"detail": "You are already connected to this user."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # Find an existing request regardless of its status.
         existing_request = ChatRequest.objects.filter(
-            sender = request.user,
-            receiver_id = receiver_id,
-            status="PENDING"
+            sender=request.user,
+            receiver=receiver,
         ).first()
+
         if existing_request:
+            if existing_request.status == "PENDING":
+                return Response(
+                    {"detail": "A request is already pending."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            if existing_request.status == "ACCEPTED":
+                return Response(
+                    {"detail": "This request was already accepted."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # A previously declined request can be sent again.
+            existing_request.status = "PENDING"
+            existing_request.save(update_fields=["status"])
+
             return Response(
-                {"details":"A chat request is already pending"},
-                status=status.HTTP_400_BAD_REQUEST
+                {
+                    "id": existing_request.id,
+                    "receiver": receiver.id,
+                    "status": existing_request.status,
+                },
+                status=status.HTTP_200_OK,
             )
 
+        # Check whether the other user has already requested you.
         reverse_request = ChatRequest.objects.filter(
-            sender_id = receiver_id,
-            receiver = request.user,
-            status="PENDING"
+            sender=receiver,
+            receiver=request.user,
+            status="PENDING",
         ).first()
+
         if reverse_request:
             return Response(
-                {"details":"This User already sent you a chat request"},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-            
-        
-
-        serializer = ChatRequestSerializer(data = request.data)
-
-        if serializer.is_valid():
-            serializer.save(
-                sender = request.user
+                {
+                    "detail": (
+                        "This user has already sent you a request. "
+                        "Check your incoming requests."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
             )
 
-            return Response(
-                serializer.data,
-                status=status.HTTP_201_CREATED
-            )
+        serializer = ChatRequestSerializer(
+            data={"receiver": receiver.id}
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save(sender=request.user)
 
         return Response(
-            serializer.errors,
-            status=status.HTTP_400_BAD_REQUEST
+            serializer.data,
+            status=status.HTTP_201_CREATED,
         )
+
 
 class ChatRequestAcceptView(APIView):
     permission_classes = [IsAuthenticated]
@@ -252,7 +308,7 @@ class ChatRequestDeclineView(APIView):
         )
 
 class ChatRequestListView(APIView):
-    Permissi_classes = [IsAuthenticated]
+    permission_classes = [IsAuthenticated]
 
     def get(self, request):
         requests = ChatRequest.objects.filter(

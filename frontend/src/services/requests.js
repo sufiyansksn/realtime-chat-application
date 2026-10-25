@@ -50,3 +50,23 @@ export const declineChatRequest = async (requestId) => {
 
     return response.data;
 }
+
+
+
+export const sendChatRequest = async (receiverId) => {
+    const token = localStorage.getItem("access_token:");
+
+    const response = await axios.post(
+        `${API_URL}/request/`,
+        {
+            receiver: receiverId,
+        },
+        {
+            headers: {
+                Authorization: `Bearer ${token}`,
+            },
+        }
+    );
+
+    return response.data;
+};
