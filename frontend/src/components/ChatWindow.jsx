@@ -6,7 +6,7 @@ import { getCurrentUser, getMessages } from "../services/auth";
 
 function ChatWindow({ selectedChat, rooms }) {
 
-    const selectedRoom = rooms.find((room) => room.id === selectedChat);
+    const selectedRoom = rooms.find((room) => String(room.id) === String(selectedChat));
 
     const roomId = selectedRoom?.id;
 
@@ -205,94 +205,91 @@ function ChatWindow({ selectedChat, rooms }) {
     };
 
 
+    
     return (
         <div className="chat-window-content">
-
-            {/* Header */}
-            <header className="chat-header">
-
-                <div className="chat-user">
-                    <div className="chat-user-avatar">{displayName.charAt(0).toUpperCase()}</div>
-
-                    <div>
-                        <h3>{displayName}</h3>
-                        <span>@{otherUser?.username}</span>
-                    </div>
+            {!selectedRoom ? (
+                <div className="empty-chat-state">
+                    <div className="empty-chat-icon">💬</div>
+                    <h2>Welcome to ChatSphere</h2>
+                    <p>
+                        Select a conversation from the sidebar to start chatting.
+                    </p>
+                    {rooms.length === 0 && (
+                        <p>Search for people and send a chat request to get started.</p>
+                    )}
                 </div>
+            ) : (
+                <>
+                    {/* Header */}
+                    <header className="chat-header">
+                        <div className="chat-user">
+                            <div className="chat-user-avatar">
+                                {displayName.charAt(0).toUpperCase()}
+                            </div>
+                            <div>
+                                <h3>{displayName}</h3>
+                                <span>@{otherUser?.username}</span>
+                            </div>
+                        </div>
 
-                <div className="chat-actions">
-                    <button>📞</button>
-                    <button>🎥</button>
-                    <button>⋮</button>
-                </div>
+                        <div className="chat-actions">
+                            <button>📞</button>
+                            <button>🎥</button>
+                            <button>⋮</button>
+                        </div>
+                    </header>
 
-            </header>
-
-
-            {/* Messages */}
-            <div className="message-list">
-
-                
-                {messages.map((message) => (
-                    <div
-                        key={message.id}
-                        className={`message ${message.type}`}
-                    >
-                        <p>{message.content}</p>
-
-                        <span className="message-meta">
-                            {message.time}
-
-                            {message.type === "sent" && (
-                                <span
-                                    className={`delivery-tick ${
-                                        message.delivered ? "delivered" : ""
-                                    }`}
-                                    title={message.delivered ? "Delivered" : "Sent"}
-                                >
-                                    {message.delivered ? "✓✓" : "✓"}
+                    {/* Messages */}
+                    <div className="message-list">
+                        {messages.map((message) => (
+                            <div
+                                key={message.id}
+                                className={`message ${message.type}`}
+                            >
+                                <p>{message.content}</p>
+                                <span className="message-meta">
+                                    {message.time}
+                                    {message.type === "sent" && (
+                                        <span
+                                            className={`delivery-tick ${
+                                                message.delivered ? "delivered" : ""
+                                            }`}
+                                            title={
+                                                message.delivered
+                                                    ? "Delivered"
+                                                    : "Sent"
+                                            }
+                                        >
+                                            {message.delivered ? "✓✓" : "✓"}
+                                        </span>
+                                    )}
                                 </span>
-                            )}
-                        </span>
+                            </div>
+                        ))}
+                        <div ref={messagesEndRef}></div>
                     </div>
-                ))}
 
-
-                <div ref={messagesEndRef}></div>
-
-            </div>
-
-
-            {/* Message Input */}
-            <div className="message-input-container">
-
-                <button className="input-action">😊</button>
-
-                <button className="input-action">📎</button>
-
-                <input
-                    type="text"
-                    placeholder="Type a message..."
-                    value={messageText}
-                    onChange={(event) =>
-                        setMessageText(event.target.value)
-                    }
-                    onKeyDown={(event) => {
-                        if (event.key === "Enter") { handleSend();}
-                    }}
-                />
-
-                <button
-                    className="send-button"
-                    onClick={handleSend}
-                >
-                    ➤
-                </button>
-
-            </div>
-
+                    {/* Message Input */}
+                    <div className="message-input-container">
+                        <button className="input-action">😊</button>
+                        <button className="input-action">📎</button>
+                        <input
+                            type="text"
+                            placeholder="Type a message..."
+                            value={messageText}
+                            onChange={(event) => setMessageText(event.target.value)}
+                            onKeyDown={(event) => {
+                                if (event.key === "Enter") handleSend();
+                            }}
+                        />
+                        <button className="send-button" onClick={handleSend}>
+                            ➤
+                        </button>
+                    </div>
+                </>
+            )}
         </div>
     );
 }
-
 export default ChatWindow;

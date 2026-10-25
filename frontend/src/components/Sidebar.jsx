@@ -3,6 +3,7 @@ import { useState, useEffect } from "react";
 import { searchUsers } from "../services/users";
 import { getChatRequests, acceptChatRequest, declineChatRequest, sendChatRequest } from "../services/requests";
 import { createPresenceWebSocket } from "../services/websocket";
+import { getCurrentUser } from "../services/auth";
 
 function Sidebar({
     selectedChat,
@@ -21,6 +22,20 @@ function Sidebar({
 
     const [onlineUsers, setOnlineUsers] = useState({});
 
+    const [currentUser, setCurrentUser] = useState(null);
+
+    useEffect(() => {
+        getCurrentUser()
+            .then((user) => setCurrentUser(user))
+            .catch((error) => {
+                console.error("Failed to load profile:", error);
+            });
+    }, []);
+
+    const profileName =
+        `${currentUser?.first_name || ""} ${currentUser?.last_name || ""}`.trim()
+        || currentUser?.username
+        || "User";
 
     
     useEffect(() => {
@@ -251,11 +266,11 @@ function Sidebar({
             <div className="profile">
 
                 <div className="profile-avatar">
-                    S
+                    {profileName.charAt(0).toUpperCase()}
                 </div>
 
                 <div className="profile-info">
-                    <h3>Sufiyan</h3>
+                    <h3>{profileName}</h3>
                     <span>Online</span>
                 </div>
 

@@ -12,33 +12,34 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
     });
     const [rooms, setRooms] = useState([]);
 
-    const loadRooms = () => {
-        getChatRooms()
-            .then((loadedRooms) => {
-                setRooms(loadedRooms);
+    const loadRooms = async () => {
+        try {
+            const loadedRooms = await getChatRooms();
+            setRooms(loadedRooms);
 
-                setSelectedChat((currentChat) => {
-                    const savedChat = currentChat || localStorage.getItem("selected_chat");
+            setSelectedChat((currentChat) => {
+                const savedChat =
+                    currentChat || localStorage.getItem("selected_chat");
 
-                    const chatExists = loadedRooms.some(
-                        (room) => String(room.id) === String(savedChat)
-                    );
+                const matchingRoom = loadedRooms.find(
+                    (room) => String(room.id) === String(savedChat)
+                );
 
-                    if (chatExists) {
-                        return loadedRooms.find(
-                            (room) => String(room.id) === String(savedChat)
-                        ).id;
-                    }
+                const nextRoom = matchingRoom || loadedRooms[0] || null;
 
-                    return loadedRooms.length > 0
-                        ? loadedRooms[0].id
-                        : "";
-                });
-            })
-            .catch((error) => {
-                console.error("getChatRooms error:", error);
+                if (nextRoom) {
+                    localStorage.setItem("selected_chat", String(nextRoom.id));
+                    return nextRoom.id;
+                }
+
+                localStorage.removeItem("selected_chat");
+                return "";
             });
+        } catch (error) {
+            console.error("getChatRooms error:", error);
+        }
     };
+    
     useEffect(() => {
         loadRooms();
     }, []);
