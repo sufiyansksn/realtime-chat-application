@@ -98,6 +98,7 @@ class MessageReceipt(models.Model):
         blank=True,
     )
 
+
     class Meta:
         constraints = [
             models.UniqueConstraint(
@@ -109,3 +110,5 @@ class MessageReceipt(models.Model):
     def __str__(self):
         return f"Message {self.message_id} -> User {self.recipient_id}"
 
+
+    

@@ -6,6 +6,7 @@ from users.serializers import UserSearchSerializer
 class RoomSerializer(serializers.ModelSerializer):
 
     other_user = serializers.SerializerMethodField()
+    last_message_at = serializers.SerializerMethodField()
 
     class Meta:
         model = Room
@@ -14,12 +15,15 @@ class RoomSerializer(serializers.ModelSerializer):
             "name",
             "created_at",
             "other_user",
+            "last_message_at",
         ]
 
     def get_other_user(self, room):
         current_user = self.context["request"].user
 
-        membership = RoomMembership.objects.filter(room=room).exclude(user=current_user).first()
+        membership = RoomMembership.objects.filter(
+            room=room
+        ).exclude(user=current_user).first()
 
         if not membership:
             return None
@@ -32,6 +36,11 @@ class RoomSerializer(serializers.ModelSerializer):
             "last_name": user.last_name,
             "username": user.username,
         }
+
+    def get_last_message_at(self, room):
+        return room.messages.order_by("-created_at").values_list(
+            "created_at", flat=True
+        ).first()
 
 
 class MessageSerializer(serializers.ModelSerializer):

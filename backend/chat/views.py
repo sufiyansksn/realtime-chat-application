@@ -17,6 +17,8 @@ from channels.layers import get_channel_layer
 from django.utils import timezone
 
 from users.models import User
+
+from django.db.models import Max
 # Create your views here.
 
 
@@ -26,8 +28,11 @@ class RoomListCreateView(ListCreateAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        return Room.objects.filter(
-            roommembership__user=self.request.user
+        return (
+            Room.objects
+            .filter(roommembership__user=self.request.user)
+            .annotate(last_message_at=Max("messages__created_at"))
+            .order_by("-last_message_at", "-created_at")
         )
 
     def perform_create(self, serializer):
