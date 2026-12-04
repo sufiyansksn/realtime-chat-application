@@ -231,6 +231,21 @@ class ChatConsumer(WebsocketConsumer):
                 recipient=membership.user,
             )
 
+        # Notifying each recipient about the new message.
+        for membership in recipient_memberships:
+            async_to_sync(self.channel_layer.group_send)(
+                f"presence_user_{membership.user_id}",
+                {
+                    "type": "chat_notification",
+                    "data": {
+                        "type": "chat_notification",
+                        "room_id": room.id,
+                        "message_id": message.id,
+                        "sender_id": self.scope["user"].id,
+                    },
+                },
+            )
+
         #broadcast the message through the channels layer
         async_to_sync(self.channel_layer.group_send)(
             self.room_group_name,
@@ -372,6 +387,9 @@ class PresenceConsumer(WebsocketConsumer):
             self.broadcast_presence("online")
 
     def presence_update(self, event):
+        self.send(text_data=json.dumps(event["data"]))
+
+    def chat_notification(self, event):
         self.send(text_data=json.dumps(event["data"]))
 
     def broadcast_presence_for_user(self, user_id, status):

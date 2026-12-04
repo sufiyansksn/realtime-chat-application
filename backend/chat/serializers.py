@@ -7,6 +7,7 @@ class RoomSerializer(serializers.ModelSerializer):
 
     other_user = serializers.SerializerMethodField()
     last_message_at = serializers.SerializerMethodField()
+    unread_count = serializers.IntegerField(read_only=True)
 
     class Meta:
         model = Room
@@ -16,6 +17,7 @@ class RoomSerializer(serializers.ModelSerializer):
             "created_at",
             "other_user",
             "last_message_at",
+            "unread_count",
         ]
 
     def get_other_user(self, room):

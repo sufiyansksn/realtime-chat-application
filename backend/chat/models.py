@@ -98,6 +98,10 @@ class MessageReceipt(models.Model):
         blank=True,
     )
 
+    read_at = models.DateTimeField(
+        null=True,
+        blank=True,
+    )
 
     class Meta:
         constraints = [

@@ -7,7 +7,7 @@ from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework import status
 
-from .models import Room, RoomMembership, Message, ChatRequest
+from .models import Room, RoomMembership, Message, ChatRequest, MessageReceipt
 from .serializers import RoomSerializer, MessageSerializer, ChatRequestSerializer, IncomingChatRequestSerializer
 
 from django.shortcuts import get_object_or_404
@@ -18,11 +18,17 @@ from django.utils import timezone
 
 from users.models import User
 
-from django.db.models import Max
+from django.db.models import Max, Count, Q
 # Create your views here.
 
 
-class RoomListCreateView(ListCreateAPIView):
+class RoomListView(ListAPIView):
+    """
+    Rooms are created ONLY by accepting a chat request.
+    (Letting users POST rooms allowed anyone to pre-create "private_X_Y" and
+    be added to two other people's private chat.)
+    """
+
 
     serializer_class = RoomSerializer
     permission_classes = [IsAuthenticated]
@@ -31,19 +37,27 @@ class RoomListCreateView(ListCreateAPIView):
         return (
             Room.objects
             .filter(roommembership__user=self.request.user)
-            .annotate(last_message_at=Max("messages__created_at"))
+            .annotate(
+                last_message_at=Max("messages__created_at"),
+                unread_count=Count(
+                    "messages__receipts",
+                    filter=Q(
+                        messages__receipts__recipient=self.request.user,
+                        messages__receipts__read_at__isnull=True,
+                    ),
+                    distinct=True,
+                ),
+            )
             .order_by("-last_message_at", "-created_at")
         )
 
-    def perform_create(self, serializer):
-        room = serializer.save(created_by=self.request.user)
 
-        RoomMembership.objects.create(
-            room=room,
-            user=self.request.user
-        )
-
-class MessageListCreateView(ListCreateAPIView):
+class MessageListView(ListAPIView):
+    """
+    History only. Messages are sent over the WebSocket, which saves them,
+    creates receipts and broadcasts. The old HTTP POST skipped all of that
+    and had no size limit.
+    """
     serializer_class = MessageSerializer
     permission_classes = [IsAuthenticated]
 
@@ -83,8 +97,6 @@ class MessageListCreateView(ListCreateAPIView):
         )
 
         if delivered_message_ids:
-            from .models import MessageReceipt
-
             MessageReceipt.objects.filter(
                 message_id__in=delivered_message_ids,
                 recipient=user,
@@ -106,16 +118,18 @@ class MessageListCreateView(ListCreateAPIView):
                         },
                     },
                 )
+        # Markin the  incoming messages as read when the user opens this conversation.
+        MessageReceipt.objects.filter(
+            message__room=room,
+            recipient=user,
+            read_at__isnull=True,
+        ).exclude(
+            message__sender=user,
+        ).update(
+            read_at=timezone.now()
+        )
 
         return Message.objects.filter(room=room).order_by("created_at")
-
-    def perform_create(self, serializer):
-        room = self.get_room()
-
-        serializer.save(
-            room=room,
-            sender=self.request.user,
-        )
 
 
 class ChatRequestCreateView(APIView):
@@ -327,7 +341,6 @@ class ChatRequestListView(APIView):
         )
 
         return Response (serializer.data)
-
 
 
 # class RoomCreateView(CreateAPIView):

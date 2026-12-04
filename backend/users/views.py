@@ -14,8 +14,14 @@ class UserSearchView(APIView):
     def get(self, request):
         query = request.query_params.get("username", "").strip()
 
+        # Require 2+ characters so nobody can dump the user list with an
+        # empty search.
+        if len(query) < 2:
+            return Response([])
+
         users = User.objects.filter(
-            username__icontains=query
+            username__icontains=query,
+            is_active=True,
         ).exclude(
             id=request.user.id
         )[:10]
