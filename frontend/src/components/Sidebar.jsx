@@ -80,17 +80,27 @@ function Sidebar({
             }
         };
 
-        const connectPresenceSocket = () => {
+        const connectPresenceSocket = async () => {
             if (!shouldReconnect) return;
-
-            const token = localStorage.getItem("access_token:");
-            if (!token) return;
 
             let currentSocket;
             try {
-                currentSocket = createPresenceWebSocket();
+                // Renews the access token first if it is about to expire. If the
+                // session is over this triggers the logout and we stop here.
+                currentSocket = await createPresenceWebSocket();
             } catch (error) {
                 console.error("Could not create presence WebSocket:", error);
+
+                // Network problem: try again. (A dead session logs out instead.)
+                if (shouldReconnect && localStorage.getItem("access_token:")) {
+                    reconnectTimer = setTimeout(connectPresenceSocket, 2000);
+                }
+                return;
+            }
+
+            // Logged out or switched page while we were waiting for the token.
+            if (!shouldReconnect) {
+                currentSocket.close();
                 return;
             }
 

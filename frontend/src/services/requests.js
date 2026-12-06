@@ -1,72 +1,24 @@
-import axios from "axios";
-
-const API_URL = "http://127.0.0.1:8000/api/chat";
+import { http } from "./api";
 
 export const getChatRequests = async () => {
-    const token = localStorage.getItem("access_token:");
-
-    const response = await axios.get(
-        `${API_URL}/requests/`,
-        {
-            headers: {
-                Authorization: `Bearer ${token}`,
-            },
-        }
-    );
-
+    const response = await http.get("/chat/requests/");
     return response.data;
 };
 
-
-export const acceptChatRequest = async (requesId) => {
-    const token = localStorage.getItem("access_token:");
-
-    const response = await axios.post(
-        `${API_URL}/request/${requesId}/accept/`,
-        {},
-        {
-            headers:{
-                Authorization: `Bearer ${token}`,
-            },
-        }
-    );
-
+export const acceptChatRequest = async (requestId) => {
+    const response = await http.post(`/chat/request/${requestId}/accept/`);
     return response.data;
-}
-
+};
 
 export const declineChatRequest = async (requestId) => {
-    const token = localStorage.getItem("access_token:");
-
-    const response = await axios.post(
-        `${API_URL}/request/${requestId}/decline/`,
-        {},
-        {
-            headers:{
-                Authorization: `Bearer ${token}`,
-            },
-        }
-    );
-
+    const response = await http.post(`/chat/request/${requestId}/decline/`);
     return response.data;
-}
-
-
+};
 
 export const sendChatRequest = async (receiverId) => {
-    const token = localStorage.getItem("access_token:");
-
-    const response = await axios.post(
-        `${API_URL}/request/`,
-        {
-            receiver: receiverId,
-        },
-        {
-            headers: {
-                Authorization: `Bearer ${token}`,
-            },
-        }
-    );
+    const response = await http.post("/chat/request/", {
+        receiver: receiverId,
+    });
 
     return response.data;
 };

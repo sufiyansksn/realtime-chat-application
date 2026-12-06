@@ -2,6 +2,8 @@ import Register from "./components/Register";
 import Login from "./components/Login";
 import ChatLayout from "./components/ChatLayout";
 import { useState, useEffect } from "react";
+import { getCurrentUser } from "./services/auth";
+import { getAccessToken, logoutRequest } from "./services/api";
 
 function App() {
 
@@ -26,33 +28,38 @@ function App() {
 
   
 
-  const handleLogout = () => {
-    localStorage.removeItem("access_token:");
+  // Logging out unmounts <ChatLayout>, and the cleanup code in Sidebar and
+  // ChatWindow closes every open WebSocket.
+  const handleLogout = async () => {
     setIsLoggedIn(false);
+    setShowRegister(false);
+    await logoutRequest(); // clears tokens, then blacklists the refresh token
   }
 
+  // services/api.js fires this when the session cannot be renewed any more
+  // (refresh token expired, blacklisted, or the account was disabled).
   useEffect(() => {
-    const token = localStorage.getItem("access_token:");
+    const onSessionEnded = () => {
+      setIsLoggedIn(false);
+      setShowRegister(false);
+    };
 
-    if (!token) {
+    window.addEventListener("auth:logout", onSessionEnded);
+
+    return () => window.removeEventListener("auth:logout", onSessionEnded);
+  }, []);
+
+  // On page load: is the saved login still valid? (renews it if needed)
+  useEffect(() => {
+    if (!getAccessToken()) {
         setIsLoading(false);
         return;
     }
 
-    fetch("http://127.0.0.1:8000/api/auth/me/", {
-        headers: {
-            Authorization: `Bearer ${token}`,
-        },
-    })
-        .then((response) => {
-            console.log("ME response:", response.status);
-
-            if (response.ok) {
-                setIsLoggedIn(true);
-            }
-
-            setIsLoading(false);
-        });
+    getCurrentUser()
+        .then(() => setIsLoggedIn(true))
+        .catch(() => setIsLoggedIn(false))
+        .finally(() => setIsLoading(false));
   }, []);
 
 

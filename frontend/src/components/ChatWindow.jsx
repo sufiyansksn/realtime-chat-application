@@ -4,7 +4,7 @@ import { createWebSocket } from "../services/websocket";
 import { getCurrentUser, getMessages } from "../services/auth";
 
 
-function ChatWindow({ selectedChat, rooms }) {
+function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
 
     const selectedRoom = rooms.find((room) => String(room.id) === String(selectedChat));
 
@@ -77,10 +77,30 @@ function ChatWindow({ selectedChat, rooms }) {
 
         let shouldReconnect = true;
 
-        const connectSocket = () => {
+        const connectSocket = async () => {
             setConnectionStatus("connecting");
 
-            const socket = createWebSocket(roomId);
+            let socket;
+            try {
+                // Renews the access token first if it is about to expire. If the
+                // session is over this triggers the logout and we stop here.
+                socket = await createWebSocket(roomId);
+            } catch (error) {
+                console.error("Could not open chat socket:", error);
+                setConnectionStatus("disconnected");
+
+                // Network problem: try again. (A dead session logs out instead.)
+                if (shouldReconnect && localStorage.getItem("access_token:")) {
+                    reconnectTimerRef.current = setTimeout(connectSocket, 2000);
+                }
+                return;
+            }
+
+            // User switched chats or logged out while we were waiting.
+            if (!shouldReconnect) {
+                socket.close();
+                return;
+            }
 
             socketRef.current = socket;
 
@@ -108,6 +128,7 @@ function ChatWindow({ selectedChat, rooms }) {
                     return;
                 }
 
+                onMessageActivity?.();
 
 
                 const formattedMessage = {
@@ -163,8 +184,15 @@ function ChatWindow({ selectedChat, rooms }) {
             // Canceling a pending reconnect timer.
             clearTimeout(reconnectTimerRef.current);
 
-            // Closing the current connection.
-            socketRef.current?.close();
+            // Closing the current connection. Handlers are removed first so this
+            // intentional close can never schedule a reconnect.
+            const socket = socketRef.current;
+            if (socket) {
+                socket.onclose = null;
+                socket.onerror = null;
+                socket.onmessage = null;
+                socket.close();
+            }
 
             socketRef.current = null;
         };

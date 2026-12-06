@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useState, useRef, useEffect } from "react";
 import "./Register.css";
+import { http, errorMessage } from "../services/api";
 
 function Register({setShowRegister}){
     
@@ -11,7 +12,10 @@ function Register({setShowRegister}){
     const [confirmPassword, setConfirmPassword] = useState("")
     const [message, setMessage] = useState("")
     const [error, setError] = useState("")
-    
+    const redirectTimer = useRef(null);
+
+    useEffect(() => () => clearTimeout(redirectTimer.current), []);
+
 
     const handleSubmit = async (event) => {
         event.preventDefault();
@@ -25,25 +29,10 @@ function Register({setShowRegister}){
             confirm_password: confirmPassword,
         };
 
-        console.log("Registration details:", registrationData);
+        try {
+            await http.post("/auth/register/", registrationData);
 
-        const response = await fetch(
-            "http://127.0.0.1:8000/api/auth/register/",
-            {
-                method: "POST",
-                headers: {
-                    "Content-Type" : "application/json",
-                },
-                body: JSON.stringify(registrationData),
-            }
-        );
-        
-        const data = await response.json()
-
-        console.log("Register response:", data);
-
-        if (response.ok){
-            setMessage("Account created successfully!");
+            setMessage("Account created successfully! Redirecting to login...");
             setError("");
 
             setFirstName("");
@@ -52,16 +41,15 @@ function Register({setShowRegister}){
             setUsername("");
             setPassword("");
             setConfirmPassword("");
-        } else {
-            const firstError = Object.values(data).flat()[0] || "Registration failed";
-            setError(firstError);
+
+            redirectTimer.current = setTimeout(
+                () => setShowRegister(false),
+                1500
+            );
+        } catch (err) {
+            setError(errorMessage(err, "Registration failed"));
             setMessage("");
         }
-
-        // console.log("Email:", email)
-        // console.log("Username:", username)
-        // console.log("Password:", password);
-        // console.log("ConfirmPassword:", confirmPassword)
     };
 
     return (

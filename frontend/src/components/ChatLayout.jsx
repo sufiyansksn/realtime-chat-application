@@ -67,10 +67,7 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
 
         {/* Right side */}
         <main className="chat-window">
-            <ChatWindow 
-                selectedChat={selectedChat}
-                rooms={rooms}
-            />
+            <ChatWindow selectedChat={selectedChat}rooms={rooms} onMessageActivity={loadRooms}/>
 
         </main>
 

@@ -73,6 +73,7 @@ INSTALLED_APPS = [
     'corsheaders',
     #Third party apps
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',
     'channels',
 
     #local apps
@@ -168,9 +169,14 @@ STATIC_URL = 'static/'
 AUTH_USER_MODEL = "users.User"
 
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES":(
+    "DEFAULT_AUTHENTICATION_CLASSES": (
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
+    # Slows down brute-force attempts (per IP address).
+    "DEFAULT_THROTTLE_RATES": {
+        "login": "10/min",
+        "register": "10/hour",
+    },
 }
 
 ASGI_APPLICATION = "config.asgi.application"
@@ -178,8 +184,10 @@ ASGI_APPLICATION = "config.asgi.application"
 SIMPLE_JWT = {
     "ACCESS_TOKEN_LIFETIME": timedelta(minutes=30),
     "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
-    "ROTATE_REFRESH_TOKENS": False, 
-    "BLACKLIST_AFTER_ROTATION": False,
+    # Every refresh returns a NEW refresh token and kills the old one, so a
+    # stolen refresh token only works until the real user refreshes next.
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
     "UPDATE_LAST_LOGIN": True,
 }
 

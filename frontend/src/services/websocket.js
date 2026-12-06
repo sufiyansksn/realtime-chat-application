@@ -1,24 +1,22 @@
+import { WS_BASE } from "./config";
+import { getFreshAccessToken } from "./api";
 
-export function createWebSocket(roomId) {
-    const token = localStorage.getItem("access_token:");
+// Both functions are async now: the access token is renewed first if it is
+// about to expire. Before, a reconnect after 30 minutes used the dead token
+// and failed forever.
 
-    if (!token) {
-        throw new Error("Access token not found.");
-    }
+export async function createWebSocket(roomId) {
+    const token = await getFreshAccessToken();
 
     return new WebSocket(
-        `ws://localhost:8000/ws/chat/${roomId}/?token=${encodeURIComponent(token)}`
+        `${WS_BASE}/ws/chat/${roomId}/?token=${encodeURIComponent(token)}`
     );
 }
 
-export function createPresenceWebSocket() {
-    const token = localStorage.getItem("access_token:");
-
-    if (!token) {
-        throw new Error("Access token not found.");
-    }
+export async function createPresenceWebSocket() {
+    const token = await getFreshAccessToken();
 
     return new WebSocket(
-        `ws://localhost:8000/ws/presence/?token=${encodeURIComponent(token)}`
+        `${WS_BASE}/ws/presence/?token=${encodeURIComponent(token)}`
     );
 }

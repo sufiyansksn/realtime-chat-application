@@ -1,59 +1,47 @@
 from urllib.parse import parse_qs
 
-from channels.middleware import BaseMiddleware
 from channels.db import database_sync_to_async
+from channels.middleware import BaseMiddleware
 from django.contrib.auth import get_user_model
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import AccessToken
 
-from rest_framework_simplejwt.tokens import UntypedToken
-from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
+# WebSocket close code the frontend treats as "your login is not valid".
+AUTH_FAILED_CODE = 4001
+
 
 @database_sync_to_async
-def get_user(user_id):
+def get_active_user(user_id):
     User = get_user_model()
-    return User.objects.get(id=user_id)
+    return User.objects.filter(id=user_id, is_active=True).first()
+
 
 class JWTAuthMiddleware(BaseMiddleware):
+    """
+    Authenticates a WebSocket with ?token=<ACCESS token>.
+
+    Only ACCESS tokens are accepted. (The old UntypedToken check also accepted
+    the 7-day REFRESH token, which should never be sent over a URL.)
+    """
+
     async def __call__(self, scope, receive, send):
-        print("JWT Middleware Running")
-
-        # Getting the query string from the WebSocket connection and convert bytes to text
-        query_string = scope["query_string"].decode()
-
-        # Parse the query string into a dictionary
-        query_params = parse_qs(query_string)
-
-        # Geting the JWT token from the "token" query parameter
+        query_params = parse_qs(scope["query_string"].decode())
         token = query_params.get("token", [None])[0]
 
-        # print("Token:", token)
+        user = None
 
         if token:
             try:
-                validated_token = UntypedToken(token)
-                user_id = validated_token["user_id"]
-
-                print("User ID:", user_id)
-
-                user = await get_user(user_id)
-                print("User:", user)
-                
-                scope["user"] = user
-
+                validated = AccessToken(token)  # checks signature, expiry, type
+                user = await get_active_user(validated["user_id"])
             except TokenError:
-                print("invalid or expired JWT token")
+                user = None
 
-                await send({
-                    "type": "websocket.close",
-                    "code": 4001,
-                })
+        if user is None:
+            # Rejects the handshake (browser sees HTTP 403 / close code 1006).
+            await send({"type": "websocket.close", "code": AUTH_FAILED_CODE})
+            return
 
-                return 
-        else:
-            print("No JWt token provided")
-            await send({
-                "type": "websocket.close",
-                "code": 4001
-            })
-            return 
+        scope["user"] = user
 
         return await super().__call__(scope, receive, send)

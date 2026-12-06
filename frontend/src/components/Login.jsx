@@ -1,5 +1,6 @@
 import { useState } from "react";
 import "./Login.css"
+import { loginRequest, errorMessage } from "../services/api";
 
 function Login({ setIsLoggedIn, setShowRegister }) {
 
@@ -13,32 +14,12 @@ function Login({ setIsLoggedIn, setShowRegister }) {
         {/* it clears any previous erros if we have */}
         setError("");
 
-        const loginData = {
-            email,
-            password,
-        }
-        
-        const response = await fetch(
-            "http://127.0.0.1:8000/api/auth/login/",
-            {
-                method:"POST",
-                headers:{
-                    "Content-Type": "application/json",
-                },
-                body: JSON.stringify(loginData),
-            }
-        );
-        const data = await response.json();
-
-        console.log("Login Response:", data);
-
-        if (response.ok){
-            localStorage.setItem("access_token:", data.access);
+        try {
+            // saves the access AND refresh token
+            await loginRequest(email.trim(), password);
             setIsLoggedIn(true);
-        }else{
-            const firstError = Object.values(data).flat() [0] || "Login failed";
-
-            setError(firstError)
+        } catch (err) {
+            setError(errorMessage(err, "Login failed"));
         }
     };
 
