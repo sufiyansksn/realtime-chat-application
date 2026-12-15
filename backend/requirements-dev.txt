@@ -1,0 +1,4 @@
+-r requirements.txt
+
+# Only needed to run the tests (fake Redis, so tests never touch real one)
+fakeredis==2.41.0

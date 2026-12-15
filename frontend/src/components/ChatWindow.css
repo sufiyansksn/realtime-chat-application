@@ -229,3 +229,17 @@
 .empty-chat-state p {
     margin: 5px 0;
 }
+
+
+/* ===== Read receipts + send errors ===== */
+
+.delivery-tick.read {
+    color: #2f9bff;
+}
+
+.send-error {
+    padding: 8px 16px;
+    font-size: 13px;
+    color: #b3261e;
+    background: #fdeceb;
+}

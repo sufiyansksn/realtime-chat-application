@@ -47,6 +47,7 @@ class RoomSerializer(serializers.ModelSerializer):
 
 class MessageSerializer(serializers.ModelSerializer):
     delivered = serializers.SerializerMethodField()
+    read = serializers.SerializerMethodField()
 
     class Meta:
         model = Message
@@ -56,33 +57,36 @@ class MessageSerializer(serializers.ModelSerializer):
             "sender",
         ]
 
-    def get_delivered(self, message):
+    def _receipt_state(self, message, field):
+        """
+        True when the receipt(s) have `field` set.
+        For a message we sent: every recipient must have it.
+        For a message we received: our own receipt.
+        Uses the prefetched receipts, so it costs no extra queries per message.
+        """
         request = self.context.get("request")
 
         if request is None or not request.user.is_authenticated:
             return False
 
-        # For a message we sent, check whether all recipients
-        # have received it.
-        if message.sender_id == request.user.id:
-            receipts = message.receipts.all()
+        receipts = list(message.receipts.all())
 
-            return (
-                receipts.exists()
-                and not receipts.filter(
-                    delivered_at__isnull=True
-                ).exists()
+        if message.sender_id == request.user.id:
+            return bool(receipts) and all(
+                getattr(receipt, field) is not None for receipt in receipts
             )
 
-        # For a message we received, check our own receipt.
-        receipt = message.receipts.filter(
-            recipient=request.user
-        ).first()
-
-        return (
-            receipt is not None
-            and receipt.delivered_at is not None
+        own = next(
+            (r for r in receipts if r.recipient_id == request.user.id), None
         )
+
+        return own is not None and getattr(own, field) is not None
+
+    def get_delivered(self, message):
+        return self._receipt_state(message, "delivered_at")
+
+    def get_read(self, message):
+        return self._receipt_state(message, "read_at")
 
 
 class ChatRequestSerializer(serializers.ModelSerializer):

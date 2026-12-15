@@ -4,6 +4,16 @@ import { createWebSocket } from "../services/websocket";
 import { getCurrentUser, getMessages } from "../services/auth";
 
 
+// Must match CHAT_MAX_MESSAGE_LENGTH on the server (backend/chat/consumer.py).
+const MAX_MESSAGE_LENGTH = 4000;
+
+const formatTime = (isoString) =>
+    new Date(isoString).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+    });
+
+
 function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
 
     const selectedRoom = rooms.find((room) => String(room.id) === String(selectedChat));
@@ -26,7 +36,18 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     const socketRef = useRef(null);
     const reconnectTimerRef = useRef(null);
 
-    const connectionTimeRef = useRef(null);
+    // A delivery tick can arrive a few milliseconds before the message it is
+    // about. Those ids wait here and are applied when the message shows up.
+    const pendingDeliveredRef = useRef(new Set());
+
+    // Always the latest callback, without re-running the socket effect.
+    const onActivityRef = useRef(onMessageActivity);
+
+    const [sendError, setSendError] = useState("");
+
+    useEffect(() => {
+        onActivityRef.current = onMessageActivity;
+    }, [onMessageActivity]);
 
 
     useEffect(() => {
@@ -40,33 +61,58 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     }, []);
 
 
+    // Loads the history. The server marks received messages as read during this
+    // call, so the sidebar is refreshed afterwards.
     useEffect(() => {
-        if (!roomId) {
+        // Wait for the current user, otherwise every message would be labelled
+        // "received" and the first (wrong) answer could overwrite the right one.
+        if (!roomId || !currentUser) {
             return;
         }
 
+        let cancelled = false;
+
+        pendingDeliveredRef.current = new Set();
+
         getMessages(roomId)
             .then((data) => {
+                if (cancelled) return;
 
-                const formattedMessages = data.map((message) => ({
+                setMessages(data.map((message) => ({
                     id: message.id,
-                    type: message.sender === currentUser?.id ? "sent" : "received",
+                    type: message.sender === currentUser.id ? "sent" : "received",
                     content: message.content,
-                    time: new Date(message.created_at).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit",}),
+                    time: formatTime(message.created_at),
                     delivered: message.delivered ?? false,
-                }));
+                    read: message.read ?? false,
+                })));
 
-                setMessages(formattedMessages);
+                onActivityRef.current?.();
             })
             .catch((error) => {
-                console.error(
-                    "Failed to load message history:",
-                    error
-                );
+                console.error("Failed to load message history:", error);
             });
+
+        return () => {
+            cancelled = true;
+            setMessages([]); // never show the previous chat while the next one loads
+        };
 
     }, [roomId, currentUser]);
 
+
+    // Tells the server "I am looking at this chat", which marks messages read.
+    const sendMarkRead = () => {
+        const socket = socketRef.current;
+
+        if (
+            socket &&
+            socket.readyState === WebSocket.OPEN &&
+            document.visibilityState === "visible"
+        ) {
+            socket.send(JSON.stringify({ type: "mark_read" }));
+        }
+    };
 
 
     //websocket useEffect
@@ -105,15 +151,22 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
             socketRef.current = socket;
 
             socket.onopen = () => {
-                console.log("WebSocket Connected!");
                 setConnectionStatus("connected");
+                sendMarkRead();
             };
 
             socket.onmessage = (event) => {
-                const data = JSON.parse(event.data); //converting string into javascript object
+                let data;
+                try {
+                    data = JSON.parse(event.data); // string -> object
+                } catch {
+                    return;
+                }
 
-                //handling the delivery status updatea
-                 if (data.type === "delivery_update") {
+                // Someone received our message: single tick becomes double tick.
+                if (data.type === "delivery_update") {
+                    pendingDeliveredRef.current.add(data.message_id);
+
                     setMessages((previousMessages) =>
                         previousMessages.map((message) =>
                             message.id === data.message_id
@@ -124,42 +177,63 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
                     return;
                 }
 
+                // The other person opened the chat: everything we sent is read.
+                if (data.type === "read_update") {
+                    if (data.reader_id !== currentUser.id) {
+                        setMessages((previousMessages) =>
+                            previousMessages.map((message) =>
+                                message.type === "sent"
+                                    ? { ...message, delivered: true, read: true }
+                                    : message
+                            )
+                        );
+                    }
+                    return;
+                }
+
+                // The server refused our message (for example, too long).
+                if (data.type === "error") {
+                    setSendError(data.detail || "Message could not be sent.");
+                    return;
+                }
+
                 if (data.type !== "chat_message"){
                     return;
                 }
 
-                onMessageActivity?.();
+                onActivityRef.current?.();
 
+                const isSent = data.sender === currentUser.id;
 
                 const formattedMessage = {
                     id: data.id,
-                    type: data.sender === currentUser.id ? "sent" : "received",
+                    type: isSent ? "sent" : "received",
                     content: data.content,
-                    time: new Date(data.created_at).toLocaleTimeString([], {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                    }),
-                    delivered: false,
+                    time: formatTime(data.created_at),
+                    delivered: pendingDeliveredRef.current.has(data.id),
+                    read: false,
                 };
 
-                setMessages((previousMessages) => [
-                    ...previousMessages,
-                    formattedMessage,
-                ]);
+                setMessages((previousMessages) =>
+                    // The history request and the live socket can overlap.
+                    previousMessages.some((message) => message.id === data.id)
+                        ? previousMessages
+                        : [...previousMessages, formattedMessage]
+                );
 
-                //Acknowledging delivvery when another user sends a message.
-                if (data.sender !== currentUser.id) {
+                // Acknowledge delivery, and mark read if this chat is on screen.
+                if (!isSent) {
                     socket.send(JSON.stringify({
                         type: "delivered",
                         message_id: data.id,
                     }));
-                    }
 
+                    sendMarkRead();
+                }
             };
 
                 
             socket.onclose = () => {
-                console.log("WebSocket Disconnected!");
                 setConnectionStatus("disconnected");
 
                 if (shouldReconnect) {
@@ -177,9 +251,20 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
 
         connectSocket();
 
+        // Coming back to this browser tab counts as reading new messages.
+        const onVisible = () => {
+            if (document.visibilityState === "visible") {
+                sendMarkRead();
+            }
+        };
+
+        document.addEventListener("visibilitychange", onVisible);
+
         return () => {
             // Preventing reconnecting after switching chats or unmounting.
             shouldReconnect = false;
+
+            document.removeEventListener("visibilitychange", onVisible);
 
             // Canceling a pending reconnect timer.
             clearTimeout(reconnectTimerRef.current);
@@ -207,14 +292,29 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     }, [messages]);
 
 
+    // One tick = sent, two = delivered, two blue = read.
+    const tickFor = (message) => {
+        if (message.read) return { symbol: "✓✓", className: "read", title: "Read" };
+        if (message.delivered) return { symbol: "✓✓", className: "delivered", title: "Delivered" };
+        return { symbol: "✓", className: "", title: "Sent" };
+    };
+
+
     const handleSend = () => {
         if (!messageText.trim()) {
             return;
         }
 
+        if (messageText.trim().length > MAX_MESSAGE_LENGTH) {
+            setSendError(`Message is too long (maximum ${MAX_MESSAGE_LENGTH} characters).`);
+            return;
+        }
+
+        setSendError("");
+
         //Checking the websocket exists and disconencted.
         if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN){
-            console.log("Websocket is not connected. Message not sent.");
+            setSendError("Not connected. Reconnecting, then try again.");
             return;
         }
 
@@ -270,33 +370,37 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
 
                     {/* Messages */}
                     <div className="message-list">
-                        {messages.map((message) => (
-                            <div
-                                key={message.id}
-                                className={`message ${message.type}`}
-                            >
-                                <p>{message.content}</p>
-                                <span className="message-meta">
-                                    {message.time}
-                                    {message.type === "sent" && (
-                                        <span
-                                            className={`delivery-tick ${
-                                                message.delivered ? "delivered" : ""
-                                            }`}
-                                            title={
-                                                message.delivered
-                                                    ? "Delivered"
-                                                    : "Sent"
-                                            }
-                                        >
-                                            {message.delivered ? "✓✓" : "✓"}
-                                        </span>
-                                    )}
-                                </span>
-                            </div>
-                        ))}
+                        {messages.map((message) => {
+                            const tick = tickFor(message);
+
+                            return (
+                                <div
+                                    key={message.id}
+                                    className={`message ${message.type}`}
+                                >
+                                    <p>{message.content}</p>
+                                    <span className="message-meta">
+                                        {message.time}
+                                        {message.type === "sent" && (
+                                            <span
+                                                className={`delivery-tick ${tick.className}`}
+                                                title={tick.title}
+                                            >
+                                                {tick.symbol}
+                                            </span>
+                                        )}
+                                    </span>
+                                </div>
+                            );
+                        })}
                         <div ref={messagesEndRef}></div>
                     </div>
+
+                    {sendError && (
+                        <div className="send-error" role="alert">
+                            {sendError}
+                        </div>
+                    )}
 
                     {/* Message Input */}
                     <div className="message-input-container">
@@ -306,7 +410,11 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
                             type="text"
                             placeholder="Type a message..."
                             value={messageText}
-                            onChange={(event) => setMessageText(event.target.value)}
+                            maxLength={MAX_MESSAGE_LENGTH}
+                            onChange={(event) => {
+                                setMessageText(event.target.value);
+                                setSendError("");
+                            }}
                             onKeyDown={(event) => {
                                 if (event.key === "Enter") handleSend();
                             }}

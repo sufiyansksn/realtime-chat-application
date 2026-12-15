@@ -10,13 +10,18 @@ from .models import Room, RoomMembership, Message, MessageReceipt
 import json
 import time
 
+from django.conf import settings
 from django.utils import timezone
+
+# Message limits. Over-long text is refused and the sender is told why.
+MAX_MESSAGE_LENGTH = getattr(settings, "CHAT_MAX_MESSAGE_LENGTH", 4000)
+# Hard cap on the raw frame so a huge payload is never even parsed.
+MAX_FRAME_BYTES = 16 * 1024
 
 # Presence uses a sorted set so each connection expires if its browser disappears
 # without sending a WebSocket disconnect event.
-redis_client = redis.Redis(
-    host="127.0.0.1",
-    port=6379,
+redis_client = redis.Redis.from_url(
+    settings.REDIS_URL,  # from backend/.env (was hardcoded to 127.0.0.1)
     decode_responses=True,
 )
 
@@ -139,21 +144,32 @@ def is_room_member(room_id, user):
     ).exists()
 
 
-@database_sync_to_async
-def make_message_delivered(message_id, recipient):
+def mark_delivered(message_id, recipient):
+    """
+    Set delivered_at once. Returns (delivered_at, changed).
+    `changed` is True only the first time, so callers broadcast one tick per
+    message instead of one per open browser tab.
+    """
     receipt = MessageReceipt.objects.filter(
         message_id=message_id,
         recipient=recipient,
     ).first()
 
     if receipt is None:
-        return None
+        return None, False
 
     if receipt.delivered_at is None:
         receipt.delivered_at = timezone.now()
         receipt.save(update_fields=["delivered_at"])
+        return receipt.delivered_at, True
 
-    return receipt.delivered_at
+    return receipt.delivered_at, False
+
+
+@database_sync_to_async
+def make_message_delivered(message_id, recipient):
+    delivered_at, _ = mark_delivered(message_id, recipient)
+    return delivered_at
 
 
 class ChatConsumer(WebsocketConsumer):
@@ -175,23 +191,35 @@ class ChatConsumer(WebsocketConsumer):
         )
         self.accept()
 
-        print("Chat WebSocket connected:", self.scope["user"], "room:", self.room_id)
-
     def disconnect(self, close_code):
         if hasattr(self, "room_group_name"):
             async_to_sync(self.channel_layer.group_discard)(
                 self.room_group_name,
                 self.channel_name,
             )
-        print("Chat WebSocket disconnected; room:", getattr(self, "room_id", None),
-            "code:", close_code)
 
-    def receive(self, text_data):
-        print("CHAT RECEIVE CALLED:", text_data)
+    def send_error(self, code, detail):
+        self.send(text_data=json.dumps({
+            "type": "error",
+            "code": code,
+            "detail": detail,
+        }))
+
+    def receive(self, text_data=None, bytes_data=None):
+        # Binary frames and non-text input are not part of the protocol.
+        if not isinstance(text_data, str):
+            return
+
+        if len(text_data) > MAX_FRAME_BYTES:
+            self.send_error("message_too_long", "That message is too large.")
+            return
 
         try:
             data = json.loads(text_data)
         except json.JSONDecodeError:
+            return
+
+        if not isinstance(data, dict):
             return
 
         message_type = data.get("type")
@@ -204,13 +232,30 @@ class ChatConsumer(WebsocketConsumer):
 
             return
 
-        #checking the content is chat message or delivered
+        # The user has this chat open and is looking at it.
+        if message_type == "mark_read":
+            self.handle_mark_read()
+            return
+
         if message_type != "chat_message":
             return
 
-        content = data.get("content", "").strip()
+        content = data.get("content")
+
+        if not isinstance(content, str):
+            self.send_error("invalid_message", "Message must be text.")
+            return
+
+        content = content.strip()
 
         if not content:
+            return
+
+        if len(content) > MAX_MESSAGE_LENGTH:
+            self.send_error(
+                "message_too_long",
+                f"Message is too long (maximum {MAX_MESSAGE_LENGTH} characters).",
+            )
             return
 
         room = Room.objects.get(id=self.room_id)
@@ -220,10 +265,10 @@ class ChatConsumer(WebsocketConsumer):
             content=content,
         )
 
-        print("MESSAGE SAVED:", message.id, message.content)
-
-        #creating a delivery receipt for each recipient
-        recipient_memberships = RoomMembership.objects.filter(room=room).exclude(user=self.scope["user"])
+        # Creating a delivery/read receipt for each recipient.
+        recipient_memberships = list(
+            RoomMembership.objects.filter(room=room).exclude(user=self.scope["user"])
+        )
 
         for membership in recipient_memberships:
             MessageReceipt.objects.get_or_create(
@@ -231,7 +276,24 @@ class ChatConsumer(WebsocketConsumer):
                 recipient=membership.user,
             )
 
-        # Notifying each recipient about the new message.
+        # Broadcast the message to the room FIRST...
+        async_to_sync(self.channel_layer.group_send)(
+            self.room_group_name,
+            {
+                "type": "chat_message",
+                "message": {
+                    "type": "chat_message",
+                    "id": message.id,
+                    "sender": message.sender_id,
+                    "content": message.content,
+                    "created_at": message.created_at.isoformat(),
+                },
+            },
+        )
+
+        # ...then notify each recipient's presence socket. If they are online
+        # that socket marks the message delivered, and the sender must already
+        # have the message on screen when that tick arrives.
         for membership in recipient_memberships:
             async_to_sync(self.channel_layer.group_send)(
                 f"presence_user_{membership.user_id}",
@@ -246,21 +308,38 @@ class ChatConsumer(WebsocketConsumer):
                 },
             )
 
-        #broadcast the message through the channels layer
+    def handle_mark_read(self):
+        """Mark everything the other person sent as read, and tell them."""
+        now = timezone.now()
+        user = self.scope["user"]
+
+        unread = MessageReceipt.objects.filter(
+            message__room_id=self.room_id,
+            recipient=user,
+            read_at__isnull=True,
+        )
+
+        # Anything that is read has also been delivered.
+        MessageReceipt.objects.filter(
+            message__room_id=self.room_id,
+            recipient=user,
+            delivered_at__isnull=True,
+        ).update(delivered_at=now)
+
+        if not unread.update(read_at=now):
+            return  # nothing new, so no broadcast
+
         async_to_sync(self.channel_layer.group_send)(
             self.room_group_name,
             {
-                "type": "chat_message",
-                "message": {
-                    "type": "chat_message",
-                    "id": message.id,
-                    "sender": message.sender_id,
-                    "content": message.content,
-                    "created_at": message.created_at.isoformat(),
+                "type": "read_update",
+                "data": {
+                    "type": "read_update",
+                    "reader_id": user.id,
+                    "read_at": now.isoformat(),
                 },
             },
         )
-        print("BROADCASTING TO GROUP:", self.room_group_name)
 
     def handle_delivery_act(self, message_id):
         message = Message.objects.filter(
@@ -291,11 +370,13 @@ class ChatConsumer(WebsocketConsumer):
 
 
     def chat_message(self, event):
-        print("CHAT EVENT RECEIVED BY CONSUMER:", event)
         self.send(text_data=json.dumps(event["message"]))
 
 
     def delivery_update(self, event):
+        self.send(text_data=json.dumps(event["data"]))
+
+    def read_update(self, event):
         self.send(text_data=json.dumps(event["data"]))
 
 
@@ -329,6 +410,9 @@ class PresenceConsumer(WebsocketConsumer):
 
         # A newly connected client needs the current status of accepted contacts.
         self.send_initial_presence()
+
+        # Anything sent to this user while they were offline is now delivered.
+        self.deliver_pending()
 
         print(
             "Presence WebSocket connected:",
@@ -390,7 +474,53 @@ class PresenceConsumer(WebsocketConsumer):
         self.send(text_data=json.dumps(event["data"]))
 
     def chat_notification(self, event):
-        self.send(text_data=json.dumps(event["data"]))
+        data = event["data"]
+
+        # This person has a live connection, so the message counts as
+        # delivered now, without waiting for them to open the chat.
+        message_id = data.get("message_id")
+
+        if message_id is not None:
+            delivered_at, changed = mark_delivered(message_id, self.user)
+
+            if changed:
+                self.notify_delivered(data["room_id"], message_id, delivered_at)
+
+        self.send(text_data=json.dumps(data))
+
+    def notify_delivered(self, room_id, message_id, delivered_at):
+        async_to_sync(self.channel_layer.group_send)(
+            f"room_{room_id}",
+            {
+                "type": "delivery_update",
+                "data": {
+                    "type": "delivery_update",
+                    "message_id": message_id,
+                    "recipient_id": self.user.id,
+                    "delivered_at": delivered_at.isoformat(),
+                },
+            },
+        )
+
+    def deliver_pending(self):
+        """
+        Messages that arrived while this user was offline become delivered
+        the moment they connect.
+        """
+        pending = list(
+            MessageReceipt.objects.filter(
+                recipient=self.user,
+                delivered_at__isnull=True,
+            ).select_related("message")[:500]
+        )
+
+        for receipt in pending:
+            delivered_at, changed = mark_delivered(receipt.message_id, self.user)
+
+            if changed:
+                self.notify_delivered(
+                    receipt.message.room_id, receipt.message_id, delivered_at
+                )
 
     def broadcast_presence_for_user(self, user_id, status):
         contact_ids = async_to_sync(get_accepted_contacts_ids)(user_id)

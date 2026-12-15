@@ -24,7 +24,7 @@ from django.db.models import Max, Count, Q
 
 class RoomListView(ListAPIView):
     """
-    Rooms are created ONLY by accepting a chat request.
+    Read-only. Rooms are created ONLY by accepting a chat request.
     (Letting users POST rooms allowed anyone to pre-create "private_X_Y" and
     be added to two other people's private chat.)
     """
@@ -118,18 +118,35 @@ class MessageListView(ListAPIView):
                         },
                     },
                 )
-        # Markin the  incoming messages as read when the user opens this conversation.
-        MessageReceipt.objects.filter(
+        # Opening the conversation means the user has read what is in it.
+        # Tell the sender straight away so they see the blue ticks.
+        now = timezone.now()
+        newly_read = MessageReceipt.objects.filter(
             message__room=room,
             recipient=user,
             read_at__isnull=True,
         ).exclude(
             message__sender=user,
         ).update(
-            read_at=timezone.now()
+            read_at=now
         )
 
-        return Message.objects.filter(room=room).order_by("created_at")
+        if newly_read:
+            async_to_sync(get_channel_layer().group_send)(
+                f"room_{room.id}",
+                {
+                    "type": "read_update",
+                    "data": {
+                        "type": "read_update",
+                        "reader_id": user.id,
+                        "read_at": now.isoformat(),
+                    },
+                },
+            )
+
+        return Message.objects.filter(room=room).order_by(
+            "created_at"
+        ).prefetch_related("receipts")
 
 
 class ChatRequestCreateView(APIView):
@@ -341,6 +358,7 @@ class ChatRequestListView(APIView):
         )
 
         return Response (serializer.data)
+
 
 
 # class RoomCreateView(CreateAPIView):
