@@ -2,7 +2,7 @@ import { useState } from "react";
 import "./Login.css"
 import { loginRequest, errorMessage } from "../services/api";
 
-function Login({ setIsLoggedIn, setShowRegister }) {
+function Login({ setIsLoggedIn, setShowRegister, onForgotPassword, notice }) {
 
     const [email, setEmail] = useState("");
     const [password, setPassword] = useState("");
@@ -32,6 +32,12 @@ function Login({ setIsLoggedIn, setShowRegister }) {
                     <h1>Welcome back!</h1>
                     <p>Sign in to your account to continue</p>
                 </div>
+
+                {notice && (
+                    <p className="login-success">
+                        {notice}
+                    </p>
+                )}
 
                 {error && (
                     <p className="login-error">
@@ -72,7 +78,7 @@ function Login({ setIsLoggedIn, setShowRegister }) {
 
                     <div className="forgot-password">
 
-                        <button type="button">
+                        <button type="button" onClick={onForgotPassword}>
                             Forgot password?
                         </button>
 

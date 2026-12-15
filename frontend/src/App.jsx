@@ -1,5 +1,6 @@
 import Register from "./components/Register";
 import Login from "./components/Login";
+import ForgotPassword from "./components/ForgotPassword";
 import ChatLayout from "./components/ChatLayout";
 import { useState, useEffect } from "react";
 import { getCurrentUser } from "./services/auth";
@@ -12,6 +13,8 @@ function App() {
   const [isDarkMode, setIsDarkMode] = useState(false);
 
   const [showRegister, setShowRegister] = useState(false);
+  const [showForgot, setShowForgot] = useState(false);
+  const [notice, setNotice] = useState("");
 
 
   const handleThemeToggle = () => {
@@ -74,11 +77,29 @@ function App() {
     />
   }
   
+  if (showForgot){
+    return <ForgotPassword
+      onBack={() => setShowForgot(false)}
+      onSuccess={() => {
+        setNotice("Password reset successfully. Please sign in.");
+        setShowForgot(false);
+      }}
+    />
+  }
+
   {/* This is Ternary operatopr. this is for remmebering heading for me. */}
   return showRegister ? (
     <Register setShowRegister={setShowRegister} />
   ) : (
-    <Login setShowRegister={setShowRegister} setIsLoggedIn={setIsLoggedIn} />
+    <Login
+      setShowRegister={setShowRegister}
+      setIsLoggedIn={setIsLoggedIn}
+      onForgotPassword={() => {
+        setNotice("");
+        setShowForgot(true);
+      }}
+      notice={notice}
+    />
   );
   
 }

@@ -9,7 +9,14 @@ from rest_framework_simplejwt.views import TokenObtainPairView
 
 from users.serializers import UserSerializer
 
-from .serializers import LoginSerializer, RegisterSerializer
+from . import password_reset
+from .serializers import (
+    LoginSerializer,
+    PasswordResetConfirmSerializer,
+    PasswordResetRequestSerializer,
+    PasswordResetVerifySerializer,
+    RegisterSerializer,
+)
 
 
 class LoginView(TokenObtainPairView):
@@ -72,3 +79,68 @@ class LogoutView(APIView):
                 pass  # already expired or blacklisted - logout still succeeds
 
         return Response(status=status.HTTP_205_RESET_CONTENT)
+
+
+
+# This is for Forgot password: request OTP -> verify OTP -> set new password
+
+class _PasswordResetBase(APIView):
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+
+
+class PasswordResetRequestView(_PasswordResetBase):
+    throttle_scope = "password_reset_request"
+
+    def post(self, request):
+        serializer = PasswordResetRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        password_reset.request_otp(serializer.validated_data["email"])
+
+        # Identical answer whether or not the email is registered.
+        return Response(
+            {"detail": "If an account exists for this email, a code has been sent."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class PasswordResetVerifyView(_PasswordResetBase):
+    throttle_scope = "password_reset_verify"
+
+    def post(self, request):
+        serializer = PasswordResetVerifySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            reset_token = password_reset.verify_otp(
+                serializer.validated_data["email"],
+                serializer.validated_data["otp"],
+            )
+        except password_reset.PasswordResetError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({"reset_token": reset_token}, status=status.HTTP_200_OK)
+
+
+class PasswordResetConfirmView(_PasswordResetBase):
+    throttle_scope = "password_reset_confirm"
+
+    def post(self, request):
+        serializer = PasswordResetConfirmSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            password_reset.reset_password(
+                serializer.validated_data["email"],
+                serializer.validated_data["reset_token"],
+                serializer.validated_data["new_password"],
+            )
+        except password_reset.PasswordResetError as error:
+            return Response({"detail": str(error)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {"detail": "Password reset successfully. You can now log in."},
+            status=status.HTTP_200_OK,
+        )

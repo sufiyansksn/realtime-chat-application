@@ -111,3 +111,39 @@ class RegisterSerializer(serializers.ModelSerializer):
             email=validated_data["email"],
             password=validated_data["password"],
         )
+
+
+# This is for Forgot password
+
+class PasswordResetRequestSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+
+
+class PasswordResetVerifySerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    otp = serializers.RegexField(
+        r"^\d{6}$",
+        error_messages={"invalid": "Enter the 6-digit code."},
+    )
+
+
+class PasswordResetConfirmSerializer(serializers.Serializer):
+    email = serializers.EmailField()
+    reset_token = serializers.CharField(max_length=200)
+    new_password = serializers.CharField(write_only=True, max_length=128)
+    confirm_password = serializers.CharField(write_only=True, max_length=128)
+
+    def validate(self, data):
+        if data["new_password"] != data["confirm_password"]:
+            raise serializers.ValidationError(
+                {"confirm_password": ["Passwords do not match."]}
+            )
+
+        user = User.objects.filter(email__iexact=data["email"].strip()).first()
+
+        try:
+            validate_password(data["new_password"], user=user)
+        except DjangoValidationError as error:
+            raise serializers.ValidationError({"new_password": list(error.messages)})
+
+        return data

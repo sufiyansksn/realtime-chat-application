@@ -182,3 +182,14 @@
         height: 58px;
     }
 }
+
+
+/* Success notice (shown after a password reset) */
+
+.login-success {
+    text-align: center;
+
+    color: #4cd08a;
+
+    margin-bottom: 15px;
+}
