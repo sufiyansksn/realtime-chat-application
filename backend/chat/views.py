@@ -18,7 +18,17 @@ from django.utils import timezone
 
 from users.models import User
 
-from django.db.models import Max, Count, Q
+from django.db import transaction
+from django.db.models import Count, F, Max, OuterRef, Prefetch, Q, Subquery
+from django.db.models.functions import Coalesce
+
+from .events import (
+    REQUESTS_CHANGED,
+    ROOMS_CHANGED,
+    announce_new_contacts,
+    notify_after_commit,
+    notify_user,
+)
 # Create your views here.
 
 
@@ -34,21 +44,40 @@ class RoomListView(ListAPIView):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        user = self.request.user
+
+        latest_message = Message.objects.filter(
+            room=OuterRef("pk")
+        ).order_by("-created_at", "-id")
+
         return (
             Room.objects
-            .filter(roommembership__user=self.request.user)
+            .filter(roommembership__user=user)
             .annotate(
                 last_message_at=Max("messages__created_at"),
+                last_message_text=Subquery(latest_message.values("content")[:1]),
+                last_message_sender_id=Subquery(latest_message.values("sender_id")[:1]),
                 unread_count=Count(
                     "messages__receipts",
                     filter=Q(
-                        messages__receipts__recipient=self.request.user,
+                        messages__receipts__recipient=user,
                         messages__receipts__read_at__isnull=True,
                     ),
                     distinct=True,
                 ),
+                # Most recent activity: the last message, or the day the chat
+                # started if nobody has written yet. (Ordering by last_message_at
+                # alone puts chats WITHOUT messages first on PostgreSQL, because
+                # PostgreSQL sorts NULL first in descending order.)
+                activity_at=Coalesce(Max("messages__created_at"), F("created_at")),
             )
-            .order_by("-last_message_at", "-created_at")
+            .prefetch_related(
+                Prefetch(
+                    "roommembership_set",
+                    queryset=RoomMembership.objects.select_related("user"),
+                )
+            )
+            .order_by("-activity_at", "-id")
         )
 
 
@@ -132,6 +161,8 @@ class MessageListView(ListAPIView):
         )
 
         if newly_read:
+            notify_user(user.id, ROOMS_CHANGED)  # their unread badge clears everywhere
+
             async_to_sync(get_channel_layer().group_send)(
                 f"room_{room.id}",
                 {
@@ -216,6 +247,8 @@ class ChatRequestCreateView(APIView):
             existing_request.status = "PENDING"
             existing_request.save(update_fields=["status"])
 
+            notify_after_commit(receiver.id, REQUESTS_CHANGED)
+
             return Response(
                 {
                     "id": existing_request.id,
@@ -249,6 +282,8 @@ class ChatRequestCreateView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save(sender=request.user)
 
+        notify_after_commit(receiver.id, REQUESTS_CHANGED)
+
         return Response(
             serializer.data,
             status=status.HTTP_201_CREATED,
@@ -259,46 +294,57 @@ class ChatRequestAcceptView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, request_id):
-        chat_request = get_object_or_404(
-            ChatRequest,
-            id=request_id
-        )
-
-        if chat_request.receiver != request.user:
-            return Response(
-                {"detail": "You are not allowed to accept this chat request."},
-                status=status.HTTP_403_FORBIDDEN
+        # One transaction with the request row locked: a double click, or two
+        # tabs, cannot accept the same request twice.
+        with transaction.atomic():
+            chat_request = get_object_or_404(
+                ChatRequest.objects.select_for_update().select_related("sender", "receiver"),
+                id=request_id,
             )
 
-        if chat_request.status != "PENDING":
-            return Response(
-                {"detail": "This chat request has been processed."},
-                status = status.HTTP_400_BAD_REQUEST
+            if chat_request.receiver != request.user:
+                return Response(
+                    {"detail": "You are not allowed to accept this chat request."},
+                    status=status.HTTP_403_FORBIDDEN
+                )
+
+            if chat_request.status != "PENDING":
+                return Response(
+                    {"detail": "This chat request has been processed."},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            user1_id = min(chat_request.sender.id, chat_request.receiver.id)
+            user2_id = max(chat_request.sender.id, chat_request.receiver.id)
+            room_name = f"private_{user1_id}_{user2_id}"
+
+            room, created = Room.objects.get_or_create(
+                name=room_name,
+                defaults={
+                    "created_by": request.user
+                }
             )
 
-        user1_id = min(chat_request.sender.id, chat_request.receiver.id)
-        user2_id = max(chat_request.sender.id, chat_request.receiver.id)
-        room_name = f"private_{user1_id}_{user2_id}"
+            RoomMembership.objects.get_or_create(
+                room=room,
+                user=chat_request.sender
+            )
 
-        room, created = Room.objects.get_or_create(
-            name = room_name,
-            defaults={
-                "created_by":request.user
-            }
-        )
+            RoomMembership.objects.get_or_create(
+                room=room,
+                user=chat_request.receiver
+            )
 
-        RoomMembership.objects.get_or_create(
-            room=room,
-            user=chat_request.sender
-        )
+            chat_request.status = "ACCEPTED"
+            chat_request.save()
 
-        RoomMembership.objects.get_or_create(
-            room=room,
-            user=chat_request.receiver
-        )
+            sender_id = chat_request.sender_id
+            receiver_id = chat_request.receiver_id
 
-        chat_request.status = "ACCEPTED"
-        chat_request.save()
+            # Pushed only after the transaction commits, so the browsers that
+            # refresh because of it always find the new room.
+            transaction.on_commit(lambda: announce_new_contacts(sender_id, receiver_id))
+            notify_after_commit(receiver_id, REQUESTS_CHANGED)  # their other tabs
 
         return Response(
             {
@@ -314,25 +360,30 @@ class ChatRequestDeclineView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, request_id):
-        chat_request = get_object_or_404(
-            ChatRequest,
-            id = request_id
-        )
-
-        if chat_request.receiver != request.user:
-            return Response(
-                {"detail":"You are not allowed to Decline this chat request"},
-                status=status.HTTP_403_FORBIDDEN
+        with transaction.atomic():
+            chat_request = get_object_or_404(
+                ChatRequest.objects.select_for_update(),
+                id=request_id,
             )
 
-        if chat_request.status != "PENDING":
-            return Response(
-                {"detail": "This chat request has been Processed"},
-                status.HTTP_400_BAD_REQUEST
-            )
+            if chat_request.receiver != request.user:
+                return Response(
+                    {"detail": "You are not allowed to Decline this chat request"},
+                    status=status.HTTP_403_FORBIDDEN
+                )
 
-        chat_request.status = "DECLINED"
-        chat_request.save()
+            if chat_request.status != "PENDING":
+                return Response(
+                    {"detail": "This chat request has been Processed"},
+                    status=status.HTTP_400_BAD_REQUEST
+                )
+
+            chat_request.status = "DECLINED"
+            chat_request.save()
+
+            # Only the decliner's own tabs are told. The sender is deliberately
+            # NOT notified of a decline; they simply keep seeing "Request Sent".
+            notify_after_commit(chat_request.receiver_id, REQUESTS_CHANGED)
 
         return Response(
             {

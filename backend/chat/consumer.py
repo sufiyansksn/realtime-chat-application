@@ -13,6 +13,8 @@ import time
 from django.conf import settings
 from django.utils import timezone
 
+from .events import ROOMS_CHANGED, notify_user
+
 # Message limits. Over-long text is refused and the sender is told why.
 MAX_MESSAGE_LENGTH = getattr(settings, "CHAT_MAX_MESSAGE_LENGTH", 4000)
 # Hard cap on the raw frame so a huge payload is never even parsed.
@@ -276,6 +278,9 @@ class ChatConsumer(WebsocketConsumer):
                 recipient=membership.user,
             )
 
+        # The sender's other tabs/devices need to move this chat to the top.
+        notify_user(self.scope["user"].id, ROOMS_CHANGED)
+
         # Broadcast the message to the room FIRST...
         async_to_sync(self.channel_layer.group_send)(
             self.room_group_name,
@@ -328,6 +333,9 @@ class ChatConsumer(WebsocketConsumer):
 
         if not unread.update(read_at=now):
             return  # nothing new, so no broadcast
+
+        # Their unread badge must clear in every tab/device.
+        notify_user(user.id, ROOMS_CHANGED)
 
         async_to_sync(self.channel_layer.group_send)(
             self.room_group_name,
@@ -471,6 +479,10 @@ class PresenceConsumer(WebsocketConsumer):
             self.broadcast_presence("online")
 
     def presence_update(self, event):
+        self.send(text_data=json.dumps(event["data"]))
+
+    def user_event(self, event):
+        """rooms_changed / requests_changed pushes (see chat/events.py)."""
         self.send(text_data=json.dumps(event["data"]))
 
     def chat_notification(self, event):

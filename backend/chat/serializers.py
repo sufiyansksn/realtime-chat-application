@@ -4,9 +4,18 @@ from users.serializers import UserSearchSerializer
 
 
 class RoomSerializer(serializers.ModelSerializer):
+    """
+    Built for RoomListView, which annotates last_message_at, last_message_text,
+    last_message_sender_id and unread_count and prefetches the memberships, so
+    listing any number of rooms costs a fixed number of queries.
+    """
+
+    PREVIEW_LENGTH = 60
 
     other_user = serializers.SerializerMethodField()
-    last_message_at = serializers.SerializerMethodField()
+    last_message_at = serializers.DateTimeField(read_only=True)
+    last_message = serializers.SerializerMethodField()
+    last_message_is_mine = serializers.SerializerMethodField()
     unread_count = serializers.IntegerField(read_only=True)
 
     class Meta:
@@ -17,32 +26,45 @@ class RoomSerializer(serializers.ModelSerializer):
             "created_at",
             "other_user",
             "last_message_at",
+            "last_message",
+            "last_message_is_mine",
             "unread_count",
         ]
 
     def get_other_user(self, room):
         current_user = self.context["request"].user
 
-        membership = RoomMembership.objects.filter(
-            room=room
-        ).exclude(user=current_user).first()
+        # .all() uses the prefetched memberships: no query per room.
+        for membership in room.roommembership_set.all():
+            if membership.user_id != current_user.id:
+                user = membership.user
 
-        if not membership:
+                return {
+                    "id": user.id,
+                    "first_name": user.first_name,
+                    "last_name": user.last_name,
+                    "username": user.username,
+                }
+
+        return None
+
+    def get_last_message(self, room):
+        text = getattr(room, "last_message_text", None)
+
+        if not text:
             return None
 
-        user = membership.user
+        text = " ".join(text.split())  # one line, even for multi-line messages
 
-        return {
-            "id": user.id,
-            "first_name": user.first_name,
-            "last_name": user.last_name,
-            "username": user.username,
-        }
+        if len(text) > self.PREVIEW_LENGTH:
+            return text[: self.PREVIEW_LENGTH - 1] + "\u2026"
 
-    def get_last_message_at(self, room):
-        return room.messages.order_by("-created_at").values_list(
-            "created_at", flat=True
-        ).first()
+        return text
+
+    def get_last_message_is_mine(self, room):
+        sender_id = getattr(room, "last_message_sender_id", None)
+
+        return sender_id is not None and sender_id == self.context["request"].user.id
 
 
 class MessageSerializer(serializers.ModelSerializer):

@@ -1,5 +1,5 @@
 import "./Sidebar.css";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { searchUsers } from "../services/users";
 import { getChatRequests, acceptChatRequest, declineChatRequest, sendChatRequest } from "../services/requests";
 import { createPresenceWebSocket } from "../services/websocket";
@@ -37,33 +37,72 @@ function Sidebar({
         || currentUser?.username
         || "User";
 
-    
+
+    // ---------------------------------------------------------------------
+    // Live data. The server pushes a small event over the presence socket
+    // whenever something changes, so nothing is polled every few seconds.
+    // ---------------------------------------------------------------------
+    const loadChatRequests = useCallback(async () => {
+        try {
+            const requests = await getChatRequests();
+
+            if (Array.isArray(requests)) {
+                setChatRequests(requests);
+            }
+        } catch (error) {
+            console.error("Failed to load chat requests:", error);
+        }
+    }, []);
+
+    // Always the latest values, so the long-lived socket below never works
+    // with stale ones.
+    const loadRoomsRef = useRef(loadRooms);
+    const searchQueryRef = useRef(searchQuery);
+
+    useEffect(() => {
+        loadRoomsRef.current = loadRooms;
+    }, [loadRooms]);
+
+    useEffect(() => {
+        searchQueryRef.current = searchQuery;
+    }, [searchQuery]);
+
+    // Re-runs the current search, so a result that said "Request Sent" turns
+    // into "Chat" as soon as the other person accepts.
+    const refreshSearch = useCallback(async () => {
+        const query = searchQueryRef.current.trim();
+
+        if (!query) return;
+
+        try {
+            const users = await searchUsers(query);
+
+            if (searchQueryRef.current.trim() === query) {
+                setSearchResults(users);
+            }
+        } catch (error) {
+            console.error("User search refresh failed:", error);
+        }
+    }, []);
+
+    // First load only. After this the server pushes "requests_changed".
     useEffect(() => {
         let isActive = true;
 
-        const loadChatRequests = async () => {
-            try {
-                const requests = await getChatRequests();
-
-                if (isActive) {
+        getChatRequests()
+            .then((requests) => {
+                if (isActive && Array.isArray(requests)) {
                     setChatRequests(requests);
                 }
-            } catch (error) {
+            })
+            .catch((error) => {
                 console.error("Failed to load chat requests:", error);
-            }
-        };
-
-        loadChatRequests();
-
-        const intervalId = setInterval(loadChatRequests, 5000);
+            });
 
         return () => {
             isActive = false;
-            clearInterval(intervalId);
         };
     }, []);
-
-
 
 
     // Keep one presence WebSocket per logged-in Sidebar and send heartbeats.
@@ -71,7 +110,16 @@ function Sidebar({
         let shouldReconnect = true;
         let reconnectTimer = null;
         let heartbeatTimer = null;
+        let refreshTimer = null;
         let socket = null;
+        let hasConnectedBefore = false;
+
+        // Several events can arrive together (a message, a read, a new order).
+        // One refresh after a short pause is enough.
+        const scheduleRoomsRefresh = () => {
+            clearTimeout(refreshTimer);
+            refreshTimer = setTimeout(() => loadRoomsRef.current?.(), 150);
+        };
 
         const clearHeartbeat = () => {
             if (heartbeatTimer) {
@@ -112,7 +160,16 @@ function Sidebar({
                     return;
                 }
 
-                console.log("Presence WebSocket connected");
+                // Events are not replayed. After a reconnect, anything that
+                // happened while we were offline is fetched again from the
+                // server (the first connection already loaded everything).
+                if (hasConnectedBefore) {
+                    loadChatRequests();
+                    scheduleRoomsRefresh();
+                    refreshSearch();
+                }
+
+                hasConnectedBefore = true;
 
                 clearHeartbeat();
                 heartbeatTimer = setInterval(() => {
@@ -131,12 +188,30 @@ function Sidebar({
                     return;
                 }
 
+                switch (data?.type) {
+                    case "chat_notification": // a message arrived, in ANY chat
+                        scheduleRoomsRefresh();
+                        return;
+
+                    case "rooms_changed": // chat list, order or unread counts changed
+                        scheduleRoomsRefresh();
+                        refreshSearch();
+                        return;
+
+                    case "requests_changed": // incoming chat requests changed
+                        loadChatRequests();
+                        refreshSearch();
+                        return;
+
+                    default:
+                        break;
+                }
+
                 if (data?.user_id == null ||
                     !["online", "offline"].includes(data.status)) {
                     return;
                 }
 
-                console.log("Presence update:", data);
                 setOnlineUsers((previousUsers) => ({
                     ...previousUsers,
                     [data.user_id]: data.status,
@@ -147,9 +222,8 @@ function Sidebar({
                 console.error("Presence WebSocket error:", error);
             };
 
-            currentSocket.onclose = (event) => {
+            currentSocket.onclose = () => {
                 clearHeartbeat();
-                console.log("Presence WebSocket closed:", event.code, event.reason);
 
                 if (shouldReconnect && localStorage.getItem("access_token:")) {
                     reconnectTimer = setTimeout(connectPresenceSocket, 2000);
@@ -162,6 +236,7 @@ function Sidebar({
         return () => {
             shouldReconnect = false;
             clearTimeout(reconnectTimer);
+            clearTimeout(refreshTimer);
             clearHeartbeat();
 
             if (socket) {
@@ -173,7 +248,7 @@ function Sidebar({
                 socket.close();
             }
         };
-    }, []);
+    }, [loadChatRequests, refreshSearch]);
 
 
     
@@ -499,14 +574,26 @@ function Sidebar({
 
                 {rooms.map((room) => {
 
+                    const other = room.other_user;
+
                     const displayName =
-                        `${room.other_user.first_name} ${room.other_user.last_name}`.trim()
-                        || room.other_user.username;
+                        `${other?.first_name || ""} ${other?.last_name || ""}`.trim()
+                        || other?.username
+                        || "Unknown";
+
+                    // selectedChat comes from localStorage as a string, room.id
+                    // is a number, so compare them as text.
+                    const isSelected = String(selectedChat) === String(room.id);
+
+                    // The open chat is being read right now, so no badge for it.
+                    const unread = isSelected ? 0 : (room.unread_count || 0);
+
+                    const isOnline = onlineUsers[other?.id] === "online";
 
                     return (
                         <div
                             key={room.id}
-                            className={`chat-item ${selectedChat === room.id ? "active-chat": "" }`}
+                            className={`chat-item ${isSelected ? "active-chat": "" } ${unread > 0 ? "has-unread" : ""}`}
                             onClick={() => setSelectedChat(room.id)}
                         >
 
@@ -517,16 +604,30 @@ function Sidebar({
                             <div className="chat-info">
 
                                 <h4>{displayName}</h4>
-                                <p>@{room.other_user.username}</p>
+
+                                <p className="chat-last-message">
+                                    {room.last_message
+                                        ? `${room.last_message_is_mine ? "You: " : ""}${room.last_message}`
+                                        : `@${other?.username || ""}`}
+                                </p>
 
                                 <span className={`presence-status ${
-                                    onlineUsers[room.other_user.id] === "online"? "online":"offline"
+                                    isOnline ? "online":"offline"
                                 }`}>
-                                    {onlineUsers[room.other_user.id] === "online"?"online":"offline"}
+                                    {isOnline ? "online":"offline"}
 
                                 </span>
 
                             </div>
+
+                            {unread > 0 && (
+                                <span
+                                    className="unread-badge"
+                                    aria-label={`${unread} unread messages`}
+                                >
+                                    {unread > 99 ? "99+" : unread}
+                                </span>
+                            )}
 
                         </div>
                     );
