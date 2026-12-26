@@ -147,6 +147,16 @@ class MessageListView(ListAPIView):
                         },
                     },
                 )
+
+        # ?peek=1 loads the history WITHOUT marking anything read. The web app
+        # uses it, and marks messages read itself (over the WebSocket) only
+        # while the chat is actually on screen. Otherwise a reload in a hidden
+        # browser tab would show the sender blue ticks nobody has earned.
+        if self.request.query_params.get("peek") == "1":
+            return Message.objects.filter(room=room).order_by(
+                "created_at"
+            ).prefetch_related("receipts")
+
         # Opening the conversation means the user has read what is in it.
         # Tell the sender straight away so they see the blue ticks.
         now = timezone.now()

@@ -4,6 +4,7 @@ import { searchUsers } from "../services/users";
 import { getChatRequests, acceptChatRequest, declineChatRequest, sendChatRequest } from "../services/requests";
 import { createPresenceWebSocket } from "../services/websocket";
 import { getCurrentUser } from "../services/auth";
+import { createBackoff } from "../services/reconnect";
 
 function Sidebar({
     selectedChat,
@@ -11,11 +12,23 @@ function Sidebar({
     rooms,
     handleLogout,
     handleThemeToggle,
-    loadRooms
+    loadRooms,
+    roomsStatus,
+    retryRooms
 }) {
 
     const [searchQuery, setSearchQuery] = useState("");
     const [searchResults, setSearchResults] = useState([]);
+    // "idle" | "short" | "loading" | "done" | "error"
+    const [searchStatus, setSearchStatus] = useState("idle");
+    const [searchedFor, setSearchedFor] = useState("");
+
+    // A short message at the top (instead of a blocking browser pop-up).
+    const [notice, setNotice] = useState("");
+
+    // What is being sent / accepted / declined right now, so a second click
+    // cannot send the same thing twice.
+    const [busy, setBusy] = useState([]);
 
     const [showRequests, setShowRequests] = useState(false);
     const [chatRequests, setChatRequests] = useState([]);
@@ -105,6 +118,36 @@ function Sidebar({
     }, []);
 
 
+    useEffect(() => {
+        if (!notice) return;
+
+        const timer = setTimeout(() => setNotice(""), 6000);
+
+        return () => clearTimeout(timer);
+    }, [notice]);
+
+    const isBusy = (key) => busy.includes(key);
+
+    // Runs `action` unless the same one is already running. The ref is updated
+    // immediately, so even two clicks in the same instant (before React has
+    // re-rendered the disabled button) start it only once.
+    const inFlightRef = useRef(new Set());
+
+    const runOnce = async (key, action) => {
+        if (inFlightRef.current.has(key)) return;
+
+        inFlightRef.current.add(key);
+        setBusy((previous) => [...previous, key]);
+
+        try {
+            await action();
+        } finally {
+            inFlightRef.current.delete(key);
+            setBusy((previous) => previous.filter((item) => item !== key));
+        }
+    };
+
+
     // Keep one presence WebSocket per logged-in Sidebar and send heartbeats.
     useEffect(() => {
         let shouldReconnect = true;
@@ -113,6 +156,17 @@ function Sidebar({
         let refreshTimer = null;
         let socket = null;
         let hasConnectedBefore = false;
+        let isConnecting = false;
+
+        // 1s, 2s, 4s ... 30s between attempts, instead of hammering the server.
+        const backoff = createBackoff();
+
+        const scheduleReconnect = () => {
+            if (!shouldReconnect || !localStorage.getItem("access_token:")) return;
+
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectPresenceSocket, backoff.nextDelay());
+        };
 
         // Several events can arrive together (a message, a read, a new order).
         // One refresh after a short pause is enough.
@@ -129,7 +183,9 @@ function Sidebar({
         };
 
         const connectPresenceSocket = async () => {
-            if (!shouldReconnect) return;
+            if (!shouldReconnect || isConnecting) return;
+
+            isConnecting = true;
 
             let currentSocket;
             try {
@@ -138,13 +194,14 @@ function Sidebar({
                 currentSocket = await createPresenceWebSocket();
             } catch (error) {
                 console.error("Could not create presence WebSocket:", error);
+                isConnecting = false;
 
                 // Network problem: try again. (A dead session logs out instead.)
-                if (shouldReconnect && localStorage.getItem("access_token:")) {
-                    reconnectTimer = setTimeout(connectPresenceSocket, 2000);
-                }
+                scheduleReconnect();
                 return;
             }
+
+            isConnecting = false;
 
             // Logged out or switched page while we were waiting for the token.
             if (!shouldReconnect) {
@@ -159,6 +216,8 @@ function Sidebar({
                     currentSocket.close();
                     return;
                 }
+
+                backoff.reset();
 
                 // Events are not replayed. After a reconnect, anything that
                 // happened while we were offline is fetched again from the
@@ -218,26 +277,48 @@ function Sidebar({
                 }));
             };
 
-            currentSocket.onerror = (error) => {
-                console.error("Presence WebSocket error:", error);
-            };
-
+            // (The browser always follows an error with a close, which
+            // handles the reconnect.)
             currentSocket.onclose = () => {
                 clearHeartbeat();
-
-                if (shouldReconnect && localStorage.getItem("access_token:")) {
-                    reconnectTimer = setTimeout(connectPresenceSocket, 2000);
-                }
+                scheduleReconnect();
             };
         };
 
+        // Try again right away, instead of waiting out the pause, when the
+        // network comes back or the user returns to this tab.
+        const reconnectNow = () => {
+            if (!shouldReconnect || isConnecting) return;
+
+            const isAlive =
+                socket &&
+                (socket.readyState === WebSocket.OPEN ||
+                    socket.readyState === WebSocket.CONNECTING);
+
+            if (isAlive) return;
+
+            clearTimeout(reconnectTimer);
+            backoff.reset();
+            connectPresenceSocket();
+        };
+
+        const onVisible = () => {
+            if (document.visibilityState === "visible") reconnectNow();
+        };
+
         connectPresenceSocket();
+
+        window.addEventListener("online", reconnectNow);
+        document.addEventListener("visibilitychange", onVisible);
 
         return () => {
             shouldReconnect = false;
             clearTimeout(reconnectTimer);
             clearTimeout(refreshTimer);
             clearHeartbeat();
+
+            window.removeEventListener("online", reconnectNow);
+            document.removeEventListener("visibilitychange", onVisible);
 
             if (socket) {
                 // Remove handlers so this intentional close cannot schedule a reconnect.
@@ -257,51 +338,55 @@ function Sidebar({
 
         if (!query) {
             setSearchResults([]);
+            setSearchStatus("idle");
             return;
         }
+
+        // The server needs at least 2 characters (so nobody can list all users).
+        if (query.length < 2) {
+            setSearchResults([]);
+            setSearchStatus("short");
+            return;
+        }
+
+        setSearchStatus("loading");
+        setSearchedFor(query);
 
         try {
             const users = await searchUsers(query);
 
-            // Do not show results if the search field was cleared
-            // while the request was still running.
-            if (searchQuery.trim() !== query) {
+            // Ignore the answer if the search box changed while we waited.
+            if (searchQueryRef.current.trim() !== query) {
                 return;
             }
 
             setSearchResults(users);
+            setSearchStatus("done");
         } catch (error) {
             console.error("User search failed:", error);
 
-            if (searchQuery.trim() === query) {
+            if (searchQueryRef.current.trim() === query) {
                 setSearchResults([]);
+                setSearchStatus("error");
             }
         }
     };
 
 
+    const handleSendRequest = (receiverId) =>
+        runOnce(`send-${receiverId}`, async () => {
+            try {
+                await sendChatRequest(receiverId);
 
-    
-    const handleSendRequest = async (receiverId) => {
-        try {
-            await sendChatRequest(receiverId);
-
-            if (searchQuery.trim()) {
-                const users = await searchUsers(searchQuery.trim());
-                setSearchResults(users);
+                await refreshSearch();
+            } catch (error) {
+                setNotice(
+                    error.response?.data?.details ||
+                    error.response?.data?.detail ||
+                    "Failed to send the chat request."
+                );
             }
-        } catch (error) {
-            const message =
-                error.response?.data?.details ||
-                error.response?.data?.detail ||
-                error.message ||
-                "Failed to send chat request.";
-
-            alert(message);
-        }
-    };
-
-
+        });
 
 
     const handleRequests = () => {
@@ -309,39 +394,48 @@ function Sidebar({
     };
 
     
-    const handleAccept = async (requestId) => {
-        try {
-            await acceptChatRequest(requestId);
+    const handleAccept = (requestId) =>
+        runOnce(`request-${requestId}`, async () => {
+            try {
+                await acceptChatRequest(requestId);
 
-            setChatRequests((previous) =>
-                previous.filter((request) => request.id !== requestId)
-            );
+                setChatRequests((previous) =>
+                    previous.filter((request) => request.id !== requestId)
+                );
 
-            await loadRooms();
-        } catch (error) {
-            console.error("Failed to accept the request:", error);
-            alert(
-                error.response?.data?.detail ||
-                "Failed to accept the chat request."
-            );
-        }
-    };
+                await loadRooms();
+            } catch (error) {
+                console.error("Failed to accept the request:", error);
 
-    const handleDecline = async (requestId) => {
-        try {
-            await declineChatRequest(requestId);
+                setNotice(
+                    error.response?.data?.detail ||
+                    "Failed to accept the chat request."
+                );
 
-            setChatRequests((previous) =>
-                previous.filter((request) => request.id !== requestId)
-            );
-        } catch (error) {
-            console.error("Failed to decline the request:", error);
-            alert(
-                error.response?.data?.detail ||
-                "Failed to decline the chat request."
-            );
-        }
-    };
+                // It may already have been handled (another tab): show the truth.
+                loadChatRequests();
+            }
+        });
+
+    const handleDecline = (requestId) =>
+        runOnce(`request-${requestId}`, async () => {
+            try {
+                await declineChatRequest(requestId);
+
+                setChatRequests((previous) =>
+                    previous.filter((request) => request.id !== requestId)
+                );
+            } catch (error) {
+                console.error("Failed to decline the request:", error);
+
+                setNotice(
+                    error.response?.data?.detail ||
+                    "Failed to decline the chat request."
+                );
+
+                loadChatRequests();
+            }
+        });
 
 
     return (
@@ -384,7 +478,7 @@ function Sidebar({
                     
                     <input
                         type="text"
-                        placeholder="Search chats..."
+                        placeholder="Search people, press Enter"
                         value={searchQuery}
                         onChange={(event) => {
                             const value = event.target.value;
@@ -392,6 +486,7 @@ function Sidebar({
 
                             if (!value.trim()) {
                                 setSearchResults([]);
+                                setSearchStatus("idle");
                             }
                         }}
                         onKeyDown={(event) => {
@@ -426,6 +521,31 @@ function Sidebar({
             </div>
 
 
+            {notice && (
+                <div className="sidebar-note sidebar-note-error" role="alert">
+                    <span>{notice}</span>
+                    <button type="button" onClick={() => setNotice("")} aria-label="Dismiss">
+                        ×
+                    </button>
+                </div>
+            )}
+
+            {/* Search feedback */}
+            {searchStatus === "loading" && (
+                <div className="sidebar-note" role="status">Searching...</div>
+            )}
+            {searchStatus === "short" && (
+                <div className="sidebar-note">Type at least 2 characters.</div>
+            )}
+            {searchStatus === "error" && (
+                <div className="sidebar-note sidebar-note-error" role="alert">
+                    Search failed. Please try again.
+                </div>
+            )}
+            {searchStatus === "done" && searchResults.length === 0 && (
+                <div className="sidebar-note">No people found for "{searchedFor}".</div>
+            )}
+
             {/* Search Results */}
             {searchResults.length > 0 && (
                 <div className="search-results">
@@ -451,7 +571,8 @@ function Sidebar({
                                 type="button"
                                 disabled={
                                     user.relationship_status === "PENDING_SENT" ||
-                                    user.relationship_status === "PENDING_RECEIVED"
+                                    user.relationship_status === "PENDING_RECEIVED" ||
+                                    isBusy(`send-${user.id}`)
                                 }
                                 onClick={() => {
                                     if (user.relationship_status === "ACCEPTED") {
@@ -545,12 +666,14 @@ function Sidebar({
                                     <div className="request-actions">
 
                                         <button className="accept-button"
+                                            disabled={isBusy(`request-${request.id}`)}
                                             onClick={() => handleAccept(request.id)}
                                         >
                                             Accept
                                         </button>
 
                                         <button className="decline-button"
+                                            disabled={isBusy(`request-${request.id}`)}
                                             onClick={() => handleDecline(request.id)}
                                         >
                                             Decline
@@ -571,6 +694,23 @@ function Sidebar({
 
             {/* Chats List */}
             <div className="chat-list">
+
+                {roomsStatus === "loading" && rooms.length === 0 && (
+                    <div className="sidebar-note" role="status">Loading chats...</div>
+                )}
+
+                {roomsStatus === "error" && rooms.length === 0 && (
+                    <div className="sidebar-note sidebar-note-error" role="alert">
+                        <span>Could not load your chats.</span>
+                        <button type="button" onClick={retryRooms}>Retry</button>
+                    </div>
+                )}
+
+                {roomsStatus === "ready" && rooms.length === 0 && (
+                    <div className="sidebar-note">
+                        No chats yet. Search for someone above and send a request.
+                    </div>
+                )}
 
                 {rooms.map((room) => {
 

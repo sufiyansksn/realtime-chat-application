@@ -2,19 +2,18 @@ import "./ChatWindow.css";
 import { useState, useEffect, useRef } from "react";
 import { createWebSocket } from "../services/websocket";
 import { getCurrentUser, getMessages } from "../services/auth";
+import { createBackoff } from "../services/reconnect";
+import { toUiMessage, mergeMessages, formatTime } from "../services/messages";
 
 
 // Must match CHAT_MAX_MESSAGE_LENGTH on the server (backend/chat/consumer.py).
 const MAX_MESSAGE_LENGTH = 4000;
 
-const formatTime = (isoString) =>
-    new Date(isoString).toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-    });
+// Keeps proxies and load balancers from closing a quiet connection.
+const PING_EVERY_MS = 25000;
 
 
-function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
+function ChatWindow({ selectedChat, rooms, roomsStatus, onMessageActivity, onBack }) {
 
     const selectedRoom = rooms.find((room) => String(room.id) === String(selectedChat));
 
@@ -30,11 +29,20 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     const [messages, setMessages] = useState([]);
     const [currentUser, setCurrentUser] = useState(null);
 
-    const [connectionStatus, setConnectionStatus] = useState(null);
+    // "connecting" | "connected" | "disconnected"
+    const [connection, setConnection] = useState("connecting");
+    // The banner is only for a connection we LOST, not for the first connect.
+    const [wasConnected, setWasConnected] = useState(false);
+
+    // "loading" | "ready" | "error"
+    const [historyStatus, setHistoryStatus] = useState("loading");
+    // Raising this number retries loading the user and the history.
+    const [attempt, setAttempt] = useState(0);
+
+    const [sendError, setSendError] = useState("");
 
     const messagesEndRef = useRef(null);
     const socketRef = useRef(null);
-    const reconnectTimerRef = useRef(null);
 
     // A delivery tick can arrive a few milliseconds before the message it is
     // about. Those ids wait here and are applied when the message shows up.
@@ -43,26 +51,32 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     // Always the latest callback, without re-running the socket effect.
     const onActivityRef = useRef(onMessageActivity);
 
-    const [sendError, setSendError] = useState("");
-
     useEffect(() => {
         onActivityRef.current = onMessageActivity;
     }, [onMessageActivity]);
 
 
+    // Who am I? (needed to tell sent messages from received ones)
     useEffect(() => {
+        let cancelled = false;
+
         getCurrentUser()
             .then((user) => {
-                setCurrentUser(user);
+                if (!cancelled) setCurrentUser(user);
             })
             .catch((error) => {
                 console.error("getCurrentUser ERROR:", error);
+                if (!cancelled) setHistoryStatus("error");
             });
-    }, []);
+
+        return () => {
+            cancelled = true;
+        };
+    }, [attempt]);
 
 
-    // Loads the history. The server marks received messages as read during this
-    // call, so the sidebar is refreshed afterwards.
+    // Loads the history. "peek" means the server does NOT mark anything read
+    // here: that happens over the WebSocket, and only while the chat is on screen.
     useEffect(() => {
         // Wait for the current user, otherwise every message would be labelled
         // "received" and the first (wrong) answer could overwrite the right one.
@@ -74,30 +88,52 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
 
         pendingDeliveredRef.current = new Set();
 
-        getMessages(roomId)
+        getMessages(roomId, { peek: true })
             .then((data) => {
                 if (cancelled) return;
 
-                setMessages(data.map((message) => ({
-                    id: message.id,
-                    type: message.sender === currentUser.id ? "sent" : "received",
-                    content: message.content,
-                    time: formatTime(message.created_at),
-                    delivered: message.delivered ?? false,
-                    read: message.read ?? false,
-                })));
+                setMessages(data.map((message) => toUiMessage(message, currentUser.id)));
+                setHistoryStatus("ready");
 
                 onActivityRef.current?.();
             })
             .catch((error) => {
                 console.error("Failed to load message history:", error);
+
+                if (!cancelled) setHistoryStatus("error");
             });
 
         return () => {
             cancelled = true;
-            setMessages([]); // never show the previous chat while the next one loads
+
+            // Never show the previous chat while the next one loads.
+            setMessages([]);
+            setHistoryStatus("loading");
         };
 
+    }, [roomId, currentUser, attempt]);
+
+
+    // After the connection came back: fetch what we missed while it was down.
+    // Kept in a ref so the socket below always calls the latest version.
+    const refreshHistoryRef = useRef(null);
+
+    useEffect(() => {
+        refreshHistoryRef.current = async () => {
+            if (!roomId || !currentUser) return;
+
+            try {
+                const data = await getMessages(roomId, { peek: true });
+
+                setMessages((onScreen) =>
+                    mergeMessages(onScreen, data.map((message) => toUiMessage(message, currentUser.id)))
+                );
+
+                onActivityRef.current?.();
+            } catch (error) {
+                console.error("Could not catch up on missed messages:", error);
+            }
+        };
     }, [roomId, currentUser]);
 
 
@@ -115,47 +151,88 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     };
 
 
-    //websocket useEffect
+    // The live connection for this chat.
     useEffect(() => {
         if (!currentUser || !roomId) {
             return;
         }
 
         let shouldReconnect = true;
+        let socket = null;
+        let isConnecting = false;
+        let hasOpenedBefore = false;
+        let reconnectTimer = null;
+        let pingTimer = null;
+
+        // 1s, 2s, 4s ... 30s between attempts, instead of hammering the server.
+        const backoff = createBackoff();
+
+        const stopPing = () => {
+            clearInterval(pingTimer);
+            pingTimer = null;
+        };
+
+        const scheduleReconnect = () => {
+            if (!shouldReconnect) return;
+
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectSocket, backoff.nextDelay());
+        };
 
         const connectSocket = async () => {
-            setConnectionStatus("connecting");
+            if (!shouldReconnect || isConnecting) return;
 
-            let socket;
+            isConnecting = true;
+            setConnection("connecting");
+
+            let created;
             try {
                 // Renews the access token first if it is about to expire. If the
                 // session is over this triggers the logout and we stop here.
-                socket = await createWebSocket(roomId);
+                created = await createWebSocket(roomId);
             } catch (error) {
                 console.error("Could not open chat socket:", error);
-                setConnectionStatus("disconnected");
+                isConnecting = false;
+                setConnection("disconnected");
 
                 // Network problem: try again. (A dead session logs out instead.)
-                if (shouldReconnect && localStorage.getItem("access_token:")) {
-                    reconnectTimerRef.current = setTimeout(connectSocket, 2000);
-                }
+                if (localStorage.getItem("access_token:")) scheduleReconnect();
                 return;
             }
 
-            // User switched chats or logged out while we were waiting.
+            isConnecting = false;
+
+            // The user switched chats or logged out while we were waiting.
             if (!shouldReconnect) {
-                socket.close();
+                created.close();
                 return;
             }
 
-            socketRef.current = socket;
+            socket = created;
+            socketRef.current = created;
 
-            socket.onopen = () => {
-                setConnectionStatus("connected");
+            created.onopen = () => {
+                backoff.reset();
+                setConnection("connected");
+                setWasConnected(true);
+
                 sendMarkRead();
+
+                // Second and later connections: fetch what we missed meanwhile.
+                if (hasOpenedBefore) {
+                    refreshHistoryRef.current?.();
+                }
+                hasOpenedBefore = true;
+
+                stopPing();
+                pingTimer = setInterval(() => {
+                    if (created.readyState === WebSocket.OPEN) {
+                        created.send(JSON.stringify({ type: "ping" }));
+                    }
+                }, PING_EVERY_MS);
             };
 
-            socket.onmessage = (event) => {
+            created.onmessage = (event) => {
                 let data;
                 try {
                     data = JSON.parse(event.data); // string -> object
@@ -191,7 +268,7 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
                     return;
                 }
 
-                // The server refused our message (for example, too long).
+                // The server refused our message (too long, too fast, ...).
                 if (data.type === "error") {
                     setSendError(data.detail || "Message could not be sent.");
                     return;
@@ -218,12 +295,12 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
                     // The history request and the live socket can overlap.
                     previousMessages.some((message) => message.id === data.id)
                         ? previousMessages
-                        : [...previousMessages, formattedMessage]
+                        : mergeMessages(previousMessages, [formattedMessage])
                 );
 
                 // Acknowledge delivery, and mark read if this chat is on screen.
                 if (!isSent) {
-                    socket.send(JSON.stringify({
+                    created.send(JSON.stringify({
                         type: "delivered",
                         message_id: data.id,
                     }));
@@ -232,47 +309,62 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
                 }
             };
 
-                
-            socket.onclose = () => {
-                setConnectionStatus("disconnected");
-
-                if (shouldReconnect) {
-                    reconnectTimerRef.current = setTimeout(() => {
-                        connectSocket();
-                    }, 2000);
-                }
+            created.onclose = () => {
+                stopPing();
+                setConnection("disconnected");
+                scheduleReconnect();
             };
 
-            socket.onerror = (error) => {
-                console.error("WebSocket Error:", error);
-                setConnectionStatus("disconnected");
+            created.onerror = () => {
+                // The browser always follows an error with a close, which
+                // handles the reconnect.
+                setConnection("disconnected");
             };
+        };
+
+        // Try again right away instead of waiting out the pause, when the
+        // network comes back or the user returns to this tab.
+        const reconnectNow = () => {
+            if (!shouldReconnect || isConnecting) return;
+
+            const isAlive =
+                socket &&
+                (socket.readyState === WebSocket.OPEN ||
+                    socket.readyState === WebSocket.CONNECTING);
+
+            if (isAlive) return;
+
+            clearTimeout(reconnectTimer);
+            backoff.reset();
+            connectSocket();
+        };
+
+        const onVisible = () => {
+            if (document.visibilityState === "visible") {
+                sendMarkRead(); // coming back to the tab counts as reading
+                reconnectNow();
+            }
         };
 
         connectSocket();
 
-        // Coming back to this browser tab counts as reading new messages.
-        const onVisible = () => {
-            if (document.visibilityState === "visible") {
-                sendMarkRead();
-            }
-        };
-
+        window.addEventListener("online", reconnectNow);
         document.addEventListener("visibilitychange", onVisible);
 
         return () => {
             // Preventing reconnecting after switching chats or unmounting.
             shouldReconnect = false;
 
+            clearTimeout(reconnectTimer);
+            stopPing();
+
+            window.removeEventListener("online", reconnectNow);
             document.removeEventListener("visibilitychange", onVisible);
 
-            // Canceling a pending reconnect timer.
-            clearTimeout(reconnectTimerRef.current);
-
-            // Closing the current connection. Handlers are removed first so this
-            // intentional close can never schedule a reconnect.
-            const socket = socketRef.current;
+            // Handlers are removed first so this intentional close can never
+            // schedule a reconnect.
             if (socket) {
+                socket.onopen = null;
                 socket.onclose = null;
                 socket.onerror = null;
                 socket.onmessage = null;
@@ -292,6 +384,38 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     }, [messages]);
 
 
+    const isConnected = connection === "connected";
+
+    const handleSend = () => {
+        const text = messageText.trim();
+
+        if (!text) {
+            return;
+        }
+
+        if (text.length > MAX_MESSAGE_LENGTH) {
+            setSendError(`Message is too long (maximum ${MAX_MESSAGE_LENGTH} characters).`);
+            return;
+        }
+
+        setSendError("");
+
+        //Checking the websocket exists and is connected.
+        if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN){
+            setSendError("Not connected. Reconnecting, then try again.");
+            return;
+        }
+
+        socketRef.current.send(JSON.stringify({
+            type : "chat_message",
+            content : text,
+        }));
+
+        //Clearing the input after sending.
+        setMessageText("");
+    };
+
+
     // One tick = sent, two = delivered, two blue = read.
     const tickFor = (message) => {
         if (message.read) return { symbol: "✓✓", className: "read", title: "Read" };
@@ -300,131 +424,158 @@ function ChatWindow({ selectedChat, rooms, onMessageActivity }) {
     };
 
 
-    const handleSend = () => {
-        if (!messageText.trim()) {
-            return;
-        }
-
-        if (messageText.trim().length > MAX_MESSAGE_LENGTH) {
-            setSendError(`Message is too long (maximum ${MAX_MESSAGE_LENGTH} characters).`);
-            return;
-        }
-
-        setSendError("");
-
-        //Checking the websocket exists and disconencted.
-        if (!socketRef.current || socketRef.current.readyState !== WebSocket.OPEN){
-            setSendError("Not connected. Reconnecting, then try again.");
-            return;
-        }
-
-        // //in this line iam sending Message through the websocket.
-        // socketRef.current.send(messageText);
-
-        const payload = {
-            type : "chat_message",
-            content : messageText.trim(),
-        };
-
-        socketRef.current.send(JSON.stringify(payload));
-
-        //Clearing the input after sending.
-        setMessageText("");
-    };
-
-
-    
-    return (
-        <div className="chat-window-content">
-            {!selectedRoom ? (
+    // ---- nothing selected ----
+    if (!selectedRoom) {
+        return (
+            <div className="chat-window-content">
                 <div className="empty-chat-state">
                     <div className="empty-chat-icon">💬</div>
-                    <h2>Welcome to ChatSphere</h2>
-                    <p>
-                        Select a conversation from the sidebar to start chatting.
-                    </p>
-                    {rooms.length === 0 && (
-                        <p>Search for people and send a chat request to get started.</p>
+
+                    {roomsStatus === "loading" && <h2>Loading your chats...</h2>}
+
+                    {roomsStatus === "error" && (
+                        <>
+                            <h2>Could not load your chats</h2>
+                            <p>Check your connection, then use Retry in the chat list.</p>
+                        </>
+                    )}
+
+                    {roomsStatus !== "loading" && roomsStatus !== "error" && (
+                        <>
+                            <h2>Welcome to ChatSphere</h2>
+                            <p>
+                                Select a conversation from the sidebar to start chatting.
+                            </p>
+                            {rooms.length === 0 && (
+                                <p>Search for people and send a chat request to get started.</p>
+                            )}
+                        </>
                     )}
                 </div>
-            ) : (
-                <>
-                    {/* Header */}
-                    <header className="chat-header">
-                        <div className="chat-user">
-                            <div className="chat-user-avatar">
-                                {displayName.charAt(0).toUpperCase()}
-                            </div>
-                            <div>
-                                <h3>{displayName}</h3>
-                                <span>@{otherUser?.username}</span>
-                            </div>
-                        </div>
+            </div>
+        );
+    }
 
-                        <div className="chat-actions">
-                            <button>📞</button>
-                            <button>🎥</button>
-                            <button>⋮</button>
-                        </div>
-                    </header>
 
-                    {/* Messages */}
-                    <div className="message-list">
-                        {messages.map((message) => {
-                            const tick = tickFor(message);
+    const showBanner =
+        connection === "disconnected" || (connection === "connecting" && wasConnected);
 
-                            return (
-                                <div
-                                    key={message.id}
-                                    className={`message ${message.type}`}
-                                >
-                                    <p>{message.content}</p>
-                                    <span className="message-meta">
-                                        {message.time}
-                                        {message.type === "sent" && (
-                                            <span
-                                                className={`delivery-tick ${tick.className}`}
-                                                title={tick.title}
-                                            >
-                                                {tick.symbol}
-                                            </span>
-                                        )}
-                                    </span>
-                                </div>
-                            );
-                        })}
-                        <div ref={messagesEndRef}></div>
+    return (
+        <div className="chat-window-content">
+
+            {/* Header */}
+            <header className="chat-header">
+                <div className="chat-user">
+                    <button
+                        type="button"
+                        className="chat-back-button"
+                        onClick={onBack}
+                        aria-label="Back to chats"
+                    >
+                        ←
+                    </button>
+
+                    <div className="chat-user-avatar">
+                        {displayName.charAt(0).toUpperCase()}
                     </div>
+                    <div>
+                        <h3>{displayName}</h3>
+                        <span>@{otherUser?.username}</span>
+                    </div>
+                </div>
+            </header>
 
-                    {sendError && (
-                        <div className="send-error" role="alert">
-                            {sendError}
-                        </div>
-                    )}
+            {showBanner && (
+                <div className="connection-banner" role="status">
+                    {connection === "connecting"
+                        ? "Reconnecting..."
+                        : "Connection lost. Reconnecting..."}
+                </div>
+            )}
 
-                    {/* Message Input */}
-                    <div className="message-input-container">
-                        <button className="input-action">😊</button>
-                        <button className="input-action">📎</button>
-                        <input
-                            type="text"
-                            placeholder="Type a message..."
-                            value={messageText}
-                            maxLength={MAX_MESSAGE_LENGTH}
-                            onChange={(event) => {
-                                setMessageText(event.target.value);
-                                setSendError("");
-                            }}
-                            onKeyDown={(event) => {
-                                if (event.key === "Enter") handleSend();
-                            }}
-                        />
-                        <button className="send-button" onClick={handleSend}>
-                            ➤
+            {/* Messages */}
+            <div className="message-list" role="log" aria-live="polite">
+
+                {historyStatus === "loading" && messages.length === 0 && (
+                    <div className="chat-state">Loading messages...</div>
+                )}
+
+                {historyStatus === "error" && (
+                    <div className="chat-state chat-state-error" role="alert">
+                        <span>Could not load the messages.</span>
+                        <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+                            Retry
                         </button>
                     </div>
-                </>
+                )}
+
+                {historyStatus === "ready" && messages.length === 0 && (
+                    <div className="chat-state">
+                        No messages yet. Say hello to {displayName || "them"}!
+                    </div>
+                )}
+
+                {messages.map((message) => {
+                    const tick = tickFor(message);
+
+                    return (
+                        <div
+                            key={message.id}
+                            className={`message ${message.type}`}
+                        >
+                            <p>{message.content}</p>
+                            <span className="message-meta">
+                                {message.time}
+                                {message.type === "sent" && (
+                                    <span
+                                        className={`delivery-tick ${tick.className}`}
+                                        title={tick.title}
+                                    >
+                                        {tick.symbol}
+                                    </span>
+                                )}
+                            </span>
+                        </div>
+                    );
+                })}
+                <div ref={messagesEndRef}></div>
+            </div>
+
+            {sendError && (
+                <div className="send-error" role="alert">
+                    {sendError}
+                </div>
             )}
+
+            {/* Message Input */}
+            <div className="message-input-container">
+                <input
+                    type="text"
+                    placeholder={isConnected ? "Type a message..." : "Waiting for connection..."}
+                    value={messageText}
+                    maxLength={MAX_MESSAGE_LENGTH}
+                    onChange={(event) => {
+                        setMessageText(event.target.value);
+                        setSendError("");
+                    }}
+                    onKeyDown={(event) => {
+                        // Enter that only confirms an IME word (Japanese,
+                        // Chinese, ...) must not send the message.
+                        if (event.key === "Enter" && !event.nativeEvent?.isComposing) {
+                            handleSend();
+                        }
+                    }}
+                />
+                <button
+                    type="button"
+                    className="send-button"
+                    onClick={handleSend}
+                    disabled={!isConnected || !messageText.trim()}
+                    aria-label="Send message"
+                >
+                    ➤
+                </button>
+            </div>
         </div>
     );
 }

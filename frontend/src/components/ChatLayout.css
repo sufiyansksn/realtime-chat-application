@@ -21,3 +21,29 @@
     background: var(--background);
     padding: 24px;
 }
+
+/* ===== Phones and small tablets: show the chat list OR the open chat ===== */
+
+@media (max-width: 768px) {
+
+    .sidebar {
+        width: 100%;
+        border-right: none;
+        padding: 14px;
+    }
+
+    .chat-window {
+        display: none;
+        width: 100%;
+        padding: 0;
+    }
+
+    /* A chat was chosen: hide the list, show the chat. */
+    .chat-layout.chat-open .sidebar {
+        display: none;
+    }
+
+    .chat-layout.chat-open .chat-window {
+        display: block;
+    }
+}

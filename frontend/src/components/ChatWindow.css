@@ -243,3 +243,66 @@
     color: #b3261e;
     background: #fdeceb;
 }
+
+
+/* ===== Connection banner, loading / empty / error states, back button ===== */
+
+.connection-banner {
+    padding: 6px 12px;
+    text-align: center;
+    font-size: 13px;
+    background: #fff4d6;
+    color: #7a5b00;
+}
+
+.chat-state {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--text-secondary);
+    font-size: 14px;
+}
+
+.chat-state-error {
+    color: #b3261e;
+}
+
+.chat-state button {
+    padding: 6px 14px;
+    border-radius: 8px;
+    border: 1px solid currentColor;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+}
+
+.send-button:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+}
+
+/* Only needed on phones, where the list and the chat are separate screens. */
+.chat-back-button {
+    display: none;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 22px;
+    line-height: 1;
+    padding: 4px 8px 4px 0;
+    cursor: pointer;
+}
+
+@media (max-width: 768px) {
+    .chat-back-button {
+        display: inline-flex;
+    }
+
+    .chat-window-content {
+        height: 100vh;
+        height: 100dvh;
+    }
+}

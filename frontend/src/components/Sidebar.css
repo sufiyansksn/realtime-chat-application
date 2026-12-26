@@ -667,3 +667,44 @@
 .chat-item.has-unread .chat-last-message {
     font-weight: 700;
 }
+
+
+/* ===== Status notes: loading, empty, error, search feedback ===== */
+
+.sidebar-note {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 8px 0;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-secondary);
+    color: var(--text-secondary);
+    font-size: 13px;
+    text-align: center;
+}
+
+.sidebar-note:not(:has(button)) {
+    justify-content: center;
+}
+
+.sidebar-note-error {
+    background: #fdeceb;
+    color: #b3261e;
+}
+
+.sidebar-note button {
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.accept-button:disabled,
+.decline-button:disabled,
+.search-result-item button:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+}

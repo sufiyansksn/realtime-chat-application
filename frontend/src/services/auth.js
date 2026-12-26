@@ -10,7 +10,11 @@ export async function getChatRooms() {
     return response.data;
 }
 
-export async function getMessages(roomId) {
-    const response = await http.get(`/chat/rooms/${roomId}/messages/`);
+// peek: load the history WITHOUT marking it read. The chat screen marks
+// messages read itself, over the WebSocket, only while they are on screen.
+export async function getMessages(roomId, { peek = false } = {}) {
+    const response = await http.get(`/chat/rooms/${roomId}/messages/`, {
+        params: peek ? { peek: 1 } : {},
+    });
     return response.data;
 }

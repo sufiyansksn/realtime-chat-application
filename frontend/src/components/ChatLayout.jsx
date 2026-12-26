@@ -12,6 +12,15 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
     });
     const [rooms, setRooms] = useState([]);
 
+    // "loading" until the first answer, "error" if that first try failed.
+    // A later refresh that fails keeps showing the chats we already have.
+    const [roomsStatus, setRoomsStatus] = useState("loading");
+    const hasLoadedRef = useRef(false);
+
+    // On a phone only one pane fits: the chat list OR the open chat.
+    // (On a wide screen both are always visible and this has no effect.)
+    const [showChatOnMobile, setShowChatOnMobile] = useState(false);
+
     // loadRooms is called from many places at once: after a message, after a
     // push event, after history loads, after a reconnect. Instead of firing
     // one request per call, a call that arrives while a request is running just
@@ -40,6 +49,8 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
                 }
 
                 setRooms(loadedRooms);
+                hasLoadedRef.current = true;
+                setRoomsStatus("ready");
 
                 setSelectedChat((currentChat) => {
                     const savedChat =
@@ -62,13 +73,31 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
             } while (loadAgainRef.current);
         } catch (error) {
             console.error("getChatRooms error:", error);
+
+            if (!hasLoadedRef.current) {
+                setRoomsStatus("error");
+            }
         } finally {
             isLoadingRef.current = false;
         }
     }, []);
 
-    useEffect(() => {
+    // "Retry" on the error screen.
+    const retryRooms = () => {
+        setRoomsStatus("loading");
         loadRooms();
+    };
+
+    // Choosing a chat also switches to the chat pane on a phone.
+    const openChat = useCallback((roomId) => {
+        setSelectedChat(roomId);
+        setShowChatOnMobile(true);
+    }, []);
+
+    // First load. (Started one tick later, so the effect itself never sets
+    // state while React is still rendering.)
+    useEffect(() => {
+        Promise.resolve().then(loadRooms);
     }, [loadRooms]);
 
     useEffect(() => {
@@ -78,15 +107,17 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
     }, [selectedChat]);
 
     return (
-        <div className="chat-layout">
+        <div className={`chat-layout ${showChatOnMobile ? "chat-open" : ""}`}>
 
         {/* Left side */}
         <aside className="sidebar">
             <Sidebar 
                 selectedChat = {selectedChat}
-                setSelectedChat = {setSelectedChat}
+                setSelectedChat = {openChat}
                 rooms = {rooms}
+                roomsStatus = {roomsStatus}
                 loadRooms = {loadRooms}
+                retryRooms = {retryRooms}
                 handleLogout = {handleLogout}
                 handleThemeToggle = {handleThemeToggle}
             />
@@ -94,7 +125,13 @@ function ChatLayout({ handleLogout, handleThemeToggle }) {
 
         {/* Right side */}
         <main className="chat-window">
-            <ChatWindow selectedChat={selectedChat} rooms={rooms} onMessageActivity={loadRooms}/>
+            <ChatWindow
+                selectedChat={selectedChat}
+                rooms={rooms}
+                roomsStatus={roomsStatus}
+                onMessageActivity={loadRooms}
+                onBack={() => setShowChatOnMobile(false)}
+            />
 
         </main>
 

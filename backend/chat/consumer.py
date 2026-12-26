@@ -20,6 +20,16 @@ MAX_MESSAGE_LENGTH = getattr(settings, "CHAT_MAX_MESSAGE_LENGTH", 4000)
 # Hard cap on the raw frame so a huge payload is never even parsed.
 MAX_FRAME_BYTES = 16 * 1024
 
+
+def _now():
+    """Seconds on a clock that never goes backwards (a function so tests can fake it)."""
+    return time.monotonic()
+
+
+# Flood control, per connection: at most this many messages in this many seconds.
+RATE_LIMIT_MESSAGES = getattr(settings, "CHAT_RATE_LIMIT_MESSAGES", 20)
+RATE_LIMIT_SECONDS = getattr(settings, "CHAT_RATE_LIMIT_SECONDS", 10)
+
 # Presence uses a sorted set so each connection expires if its browser disappears
 # without sending a WebSocket disconnect event.
 redis_client = redis.Redis.from_url(
@@ -200,6 +210,20 @@ class ChatConsumer(WebsocketConsumer):
                 self.channel_name,
             )
 
+    def is_rate_limited(self):
+        """Sliding window: True when this connection is sending too fast."""
+        now = _now()
+        recent = self.__dict__.setdefault("recent_sends", [])
+
+        while recent and now - recent[0] > RATE_LIMIT_SECONDS:
+            recent.pop(0)
+
+        if len(recent) >= RATE_LIMIT_MESSAGES:
+            return True
+
+        recent.append(now)
+        return False
+
     def send_error(self, code, detail):
         self.send(text_data=json.dumps({
             "type": "error",
@@ -240,6 +264,15 @@ class ChatConsumer(WebsocketConsumer):
             return
 
         if message_type != "chat_message":
+            return
+
+        # Counted before anything is saved, so a flood of long or invalid
+        # messages cannot be used to hammer the server either.
+        if self.is_rate_limited():
+            self.send_error(
+                "rate_limited",
+                "You are sending messages too fast. Please slow down.",
+            )
             return
 
         content = data.get("content")

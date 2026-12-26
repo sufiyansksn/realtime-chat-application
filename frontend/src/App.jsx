@@ -9,7 +9,8 @@ import { getAccessToken, logoutRequest } from "./services/api";
 function App() {
 
   const [isLoggedIn, setIsLoggedIn] = useState(false);
-  const [isLoading, setIsLoading] = useState(true);
+  // Only "checking" when there is a saved login to check.
+  const [isLoading, setIsLoading] = useState(() => Boolean(getAccessToken()));
   const [isDarkMode, setIsDarkMode] = useState(false);
 
   const [showRegister, setShowRegister] = useState(false);
@@ -55,7 +56,6 @@ function App() {
   // On page load: is the saved login still valid? (renews it if needed)
   useEffect(() => {
     if (!getAccessToken()) {
-        setIsLoading(false);
         return;
     }
 
